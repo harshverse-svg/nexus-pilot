@@ -131,3 +131,10 @@ learning.db
 minion_logs/
 *.oj-debug.json
 oj-debug.*.json
+
+cloud-keys.env
+*.pem
+*.key
+workflows.json
+routines.json
+app_notes.json

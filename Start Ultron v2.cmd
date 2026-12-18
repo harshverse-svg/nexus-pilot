@@ -1,6 +1,7 @@
 @echo off
-rem Launches standalone OpenUltron v2 cleanly with isolated state (D:\OpenUltron-v2-data).
-rem Runs on alternate ports 8010/5174 when v1 is already running so both versions stay isolated.
+rem Launches Nexus Pilot (OpenUltron v2) standalone with isolated D:\OpenUltron-v2-data state.
+rem Cleanly stops any old v1 background process from scratch\OpenUltron\.venv so only v2 owns mic & HUD.
+powershell -NoProfile -Command "Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -like '*\scratch\OpenUltron\.venv\*' } | Stop-Process -Force -ErrorAction SilentlyContinue"
 cd /d "%~dp0"
 set "OPENJARVIS_HOME=D:\OpenUltron-v2-data"
 set "ULTRON_V2_ISOLATE=1"

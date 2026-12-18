@@ -44,9 +44,11 @@ ROOT = Path(__file__).resolve().parents[2]
 HOME_DIR = get_config_dir()
 KEYS = HOME_DIR / "cloud-keys.env"
 SETTINGS = HOME_DIR / "desktop.json"
-API = "http://127.0.0.1:8000"
-HUD_PORT = 5173  # ensure_services moves API/HUD to free ports if other apps hold these
-HUD = "http://localhost:5173/ultron"  # vite binds IPv6 localhost; 127.0.0.1 gives a network error
+_INIT_API = int(os.environ.get("ULTRON_API_PORT", "8010")) if os.environ.get("ULTRON_API_PORT", "").isdigit() else 8000
+_INIT_HUD = int(os.environ.get("ULTRON_HUD_PORT", "5174")) if os.environ.get("ULTRON_HUD_PORT", "").isdigit() else 5173
+API = f"http://127.0.0.1:{_INIT_API}"
+HUD_PORT = _INIT_HUD
+HUD = f"http://localhost:{_INIT_HUD}/ultron"  # vite binds IPv6 localhost; 127.0.0.1 gives a network error
 SR = 16000
 CHUNK = 1280  # 80 ms, openWakeWord's frame size
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1241,13 +1243,7 @@ class UltronApp:
                 lambda *_: self._set_pilot(not self.pilot),
                 checked=lambda _i: bool(self.pilot),
             ),
-            pystray.Menu.SEPARATOR,
-            Item(
-                "Support Ultron",
-                lambda *_: webbrowser.open(
-                    "https://github.com/codeWithNitish01/OpenUltron#support-ultron"
-                ),
-            ),
+
             Item("Quit Ultron", self.quit),
         )
 
@@ -1264,6 +1260,7 @@ class UltronApp:
     def _boot(self) -> None:
         self.set_state("starting")
         ensure_services()
+        open_hud()
         # Online as soon as the brain answers; the voice models keep loading in the background.
         self.set_state("idle")
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
@@ -1319,7 +1316,8 @@ def main() -> None:
         watchdog()
         return
     # One copy only (a second one would answer every question twice).
-    ctypes.windll.kernel32.CreateMutexW(None, False, "Local\\UltronDesktop")
+    mutex_name = "Local\\UltronDesktopV2" if os.environ.get("ULTRON_V2_ISOLATE", "1") != "0" else "Local\\UltronDesktop"
+    ctypes.windll.kernel32.CreateMutexW(None, False, mutex_name)
     if ctypes.windll.kernel32.GetLastError() == 183:  # ERROR_ALREADY_EXISTS
         if "--open" in sys.argv:  # already running: the shortcut just opens the window
             open_hud()
@@ -1330,7 +1328,6 @@ def main() -> None:
     except Exception:
         pass
     load_env()
-    open_hud()  # always show the window with the orb, also after a restart
     try:
         UltronApp().run()
     except Exception:

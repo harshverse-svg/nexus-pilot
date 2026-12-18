@@ -1,6 +1,8 @@
 ﻿import React, { useCallback, useEffect, useState } from 'react';
 import {
   Activity,
+  BookOpen,
+  KeyRound,
   CircleDot,
   Cpu,
   Eye,
@@ -77,6 +79,14 @@ interface SemanticHit {
   method: string;
 }
 
+interface KeySlot {
+  env: string;
+  label: string;
+  url: string;
+  required: boolean;
+  present: boolean;
+}
+
 interface RollbackItem {
   batch_id: string;
   label: string;
@@ -109,7 +119,7 @@ const CLOCK_LABELS: Array<{ key: string; label: string }> = [
 ];
 
 export const UltronUpgradePanel: React.FC<Props> = ({ baseUrl = '', getHeaders, onStatusToast }) => {
-  const [tab, setTab] = useState<'control' | 'automate' | 'workflows' | 'clocks'>('control');
+  const [tab, setTab] = useState<'control' | 'automate' | 'workflows' | 'keys' | 'clocks'>('control');
   const [mode, setMode] = useState<ExecutionMode>('drive');
   const [driftMode, setDriftMode] = useState<DriftMode>('standard');
   const [keepLocal, setKeepLocal] = useState(false);
@@ -139,6 +149,8 @@ export const UltronUpgradePanel: React.FC<Props> = ({ baseUrl = '', getHeaders, 
   const [semQuery, setSemQuery] = useState('');
   const [semHits, setSemHits] = useState<SemanticHit[]>([]);
   const [rollbacks, setRollbacks] = useState<RollbackItem[]>([]);
+  const [keySlots, setKeySlots] = useState<KeySlot[]>([]);
+  const [keyDrafts, setKeyDrafts] = useState<Record<string, string>>({});
   const [errorMsg, setErrorMsg] = useState('');
 
   const api = useCallback(
@@ -194,13 +206,14 @@ export const UltronUpgradePanel: React.FC<Props> = ({ baseUrl = '', getHeaders, 
 
   const refreshAll = useCallback(async () => {
     try {
-      const [tel, doc, wf, notes, autoData, rbData] = await Promise.all([
+      const [tel, doc, wf, notes, autoData, rbData, keysData] = await Promise.all([
         api<{ clocks_ms: Record<string, ClockMetric> }>('/telemetry'),
         api<DoctorState>('/doctor'),
         api<{ workflows: WorkflowSpec[] }>('/workflows'),
         api<{ notes: Record<string, string[]> }>('/app-notes'),
         api<{ rules: AutomationRule[]; clipboard_watch: boolean }>('/automations'),
         api<{ checkpoints: RollbackItem[] }>('/rollback'),
+        api<{ slots: KeySlot[] }>('/keys'),
       ]);
       setClocks(tel.clocks_ms || {});
       setDoctor(doc);
@@ -209,6 +222,7 @@ export const UltronUpgradePanel: React.FC<Props> = ({ baseUrl = '', getHeaders, 
       setRules(autoData.rules || []);
       setClipWatch(Boolean(autoData.clipboard_watch));
       setRollbacks(rbData.checkpoints || []);
+      setKeySlots(keysData.slots || []);
     } catch {
       // Transient polling errors surfaced via refreshState
     }
@@ -392,7 +406,7 @@ export const UltronUpgradePanel: React.FC<Props> = ({ baseUrl = '', getHeaders, 
           </h2>
         </div>
         <div role="tablist" aria-label="Runtime sections" className="flex flex-wrap gap-1 rounded-lg bg-[var(--color-bg-secondary)] p-1">
-          {(['control', 'automate', 'workflows', 'clocks'] as const).map((t) => (
+          {(['control', 'automate', 'workflows', 'keys', 'clocks'] as const).map((t) => (
             <button
               key={t}
               type="button"
@@ -592,6 +606,16 @@ export const UltronUpgradePanel: React.FC<Props> = ({ baseUrl = '', getHeaders, 
                 }`}
               >
                 <Eye className="h-3.5 w-3.5" aria-hidden="true" /> Mask Apps
+              </button>
+              <button
+                type="button"
+                onClick={async () => {
+                  await api('/task/run', { method: 'POST', body: JSON.stringify({ goal: 'read_all and summarize the entire page or email', max_turns: 4 }) });
+                  notify('Reading full email/page...');
+                }}
+                className="inline-flex items-center gap-1 rounded bg-[var(--color-surface)] px-2 py-1 text-xs font-medium ring-1 ring-[var(--color-border)]"
+              >
+                <BookOpen className="h-3.5 w-3.5" aria-hidden="true" /> Read Whole Page
               </button>
             </div>
           </div>
@@ -823,6 +847,52 @@ export const UltronUpgradePanel: React.FC<Props> = ({ baseUrl = '', getHeaders, 
               ))}
             </div>
           </div>
+        </div>
+      )}
+
+      {tab === 'keys' && (
+        <div className="flex flex-col gap-2.5 text-xs">
+          <p className="text-[var(--color-text-secondary)]">
+            Active now: NVIDIA NIM free VLM/Decision + local Ollama gemma4:e4b &amp; embeddinggemma. Optional extra free slots below stay saved locally in cloud-keys.env.
+          </p>
+          {keySlots.map((s) => (
+            <div key={s.env} className="flex flex-col gap-1.5 rounded-lg bg-[var(--color-bg-secondary)] p-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="inline-flex items-center gap-1.5 font-semibold">
+                  <KeyRound className="h-3.5 w-3.5 text-[var(--color-accent)]" aria-hidden="true" />
+                  {s.label}
+                </span>
+                <span className={`rounded px-1.5 py-0.5 font-[family-name:var(--font-hud)] text-[10px] ${
+                  s.present ? 'bg-[var(--color-accent-subtle)] text-[var(--color-accent)]' : 'bg-[var(--color-surface)] text-[var(--color-text-secondary)]'
+                }`}>
+                  {s.present ? 'Ready' : 'Optional slot empty'}
+                </span>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="password"
+                  value={keyDrafts[s.env] || ''}
+                  onChange={(e) => setKeyDrafts((d) => ({ ...d, [s.env]: e.target.value }))}
+                  placeholder={s.present ? '•••••••• (Saved — paste to update)' : `Paste ${s.env} here...`}
+                  className="min-w-0 flex-1 rounded bg-[var(--color-surface)] px-2.5 py-1 ring-1 ring-[var(--color-border)]"
+                />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const val = (keyDrafts[s.env] || '').trim();
+                    if (!val) return;
+                    await api('/keys', { method: 'POST', body: JSON.stringify({ env: s.env, value: val }) });
+                    setKeyDrafts((d) => ({ ...d, [s.env]: '' }));
+                    await refreshAll();
+                    notify(`Saved ${s.env}`);
+                  }}
+                  className="rounded bg-[var(--color-accent)] px-2.5 py-1 font-medium text-[var(--color-on-accent)]"
+                >
+                  Save
+                </button>
+              </div>
+            </div>
+          ))}
         </div>
       )}
 

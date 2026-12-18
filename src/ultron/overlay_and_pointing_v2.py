@@ -883,6 +883,52 @@ class LocalOCRPointer:
         return best_box
 
 
+
+def render_som_annotated_frame(
+    pil_img: Image.Image,
+    controls: list[Any],
+    screen_w: int,
+    screen_h: int,
+    *,
+    max_items: int = 44,
+    quality: int = 76,
+) -> tuple[str, list[list[Any]]]:
+    """Overlay Set-of-Marks numbered boxes on a frame copy & emit OpenSky compact hints."""
+    import base64
+    import io
+
+    img = pil_img.convert("RGB").copy()
+    iw, ih = img.size
+    draw = ImageDraw.Draw(img)
+    font = _load_font(12, mono=True)
+    legend: list[list[Any]] = []
+    sx = iw / float(max(1, screen_w))
+    sy = ih / float(max(1, screen_h))
+
+    for it in controls[:max_items]:
+        if getattr(it, "is_password", False):
+            continue
+        l, t, r, b = it.rect
+        x0 = max(0, min(iw - 1, int(l * sx)))
+        y0 = max(0, min(ih - 1, int(t * sy)))
+        x1 = max(x0 + 2, min(iw - 1, int(r * sx)))
+        y1 = max(y0 + 2, min(ih - 1, int(b * sy)))
+        draw.rectangle([x0, y0, x1, y1], outline=(34, 211, 238), width=2)
+        tag = f"#{it.index}"
+        bx0 = max(0, x0)
+        by0 = max(0, y0 - 15)
+        draw.rectangle([bx0, by0, min(iw - 1, bx0 + len(tag) * 7 + 8), by0 + 15], fill=(8, 12, 18))
+        draw.text((bx0 + 4, by0 + 1), tag, fill=(34, 211, 238), font=font)
+        nx = round(it.center[0] * 1000.0 / max(1, screen_w))
+        ny = round(it.center[1] * 1000.0 / max(1, screen_h))
+        legend.append([it.index, it.role, (it.name or "")[:48], nx, ny])
+
+    buf = io.BytesIO()
+    img.save(buf, format="JPEG", quality=quality, optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("ascii")
+    return f"data:image/jpeg;base64,{b64}", legend
+
+
 OVERLAY = OverlayEngineV2()
 OCR_POINTER = LocalOCRPointer()
 

@@ -604,7 +604,7 @@ class NIMFastDecider(_ModelDeciderBase):
             "ULTRON_NIM_URL", "https://integrate.api.nvidia.com/v1/chat/completions"
         )
         self.model = model or os.environ.get(
-            "ULTRON_DECIDER_MODEL", "nvidia/llama-3.1-nemotron-nano-8b-v1"
+            "ULTRON_DECIDER_MODEL", "nvidia/nemotron-3.5-lightning-30b-a3b"
         )
 
     def _api_key(self) -> str:
@@ -634,7 +634,8 @@ class NIMFastDecider(_ModelDeciderBase):
                         "model": self.model,
                         "messages": self.build_messages(q),
                         "temperature": 0.0,
-                        "max_tokens": 120,
+                        "max_tokens": 160,
+                        "chat_template_kwargs": {"enable_thinking": False},
                     },
                 )
                 r.raise_for_status()
@@ -727,6 +728,75 @@ class DeciderRouter:
             needs_hand=True,
             reason="Decider offline fallback",
         )
+
+
+
+OPTIONAL_KEY_SLOTS = (
+    {"env": "NVIDIA_API_KEY", "label": "NVIDIA NIM (Active Free Tier)", "url": "https://build.nvidia.com", "required": True},
+    {"env": "GEMINI_API_KEY", "label": "Google Gemini (Optional Live Vision)", "url": "https://aistudio.google.com/apikey", "required": False},
+    {"env": "OPENROUTER_API_KEY", "label": "OpenRouter (Optional Free Models)", "url": "https://openrouter.ai/keys", "required": False},
+    {"env": "GROQ_API_KEY", "label": "Groq (Optional Ultra-Fast Inference)", "url": "https://console.groq.com/keys", "required": False},
+)
+
+
+def _read_env_keys() -> dict[str, str]:
+    found: dict[str, str] = {}
+    for p in (get_config_dir() / "cloud-keys.env", Path.home() / ".openjarvis" / "cloud-keys.env"):
+        if p.exists():
+            for ln in p.read_text(encoding="utf-8", errors="ignore").splitlines():
+                ln = ln.strip()
+                if ln and not ln.startswith("#") and "=" in ln:
+                    k, v = ln.split("=", 1)
+                    val = v.strip().strip(chr(34) + chr(39))
+                    if val and k.strip() not in found:
+                        found[k.strip()] = val
+    for slot in OPTIONAL_KEY_SLOTS:
+        v = os.environ.get(slot["env"], "").strip()
+        if v:
+            found[slot["env"]] = v
+    return found
+
+
+def get_key_value(env_name: str) -> str:
+    return _read_env_keys().get(env_name, "")
+
+
+def key_slots_status() -> list[dict[str, Any]]:
+    keys = _read_env_keys()
+    return [
+        {
+            "env": slot["env"],
+            "label": slot["label"],
+            "url": slot["url"],
+            "required": slot["required"],
+            "present": bool(keys.get(slot["env"])),
+        }
+        for slot in OPTIONAL_KEY_SLOTS
+    ]
+
+
+def save_extra_key(env_name: str, secret_value: str) -> dict[str, Any]:
+    allowed = {s["env"] for s in OPTIONAL_KEY_SLOTS}
+    if env_name not in allowed:
+        raise ValueError(f"Unsupported key slot: {env_name}")
+    val = secret_value.strip()
+    target = get_config_dir() / "cloud-keys.env"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines: list[str] = []
+    if target.exists():
+        lines = [
+            ln for ln in target.read_text(encoding="utf-8", errors="ignore").splitlines()
+            if not ln.strip().startswith(f"{env_name}=")
+        ]
+    if val:
+        lines.append(f"{env_name}={val}")
+        os.environ[env_name] = val
+    else:
+        os.environ.pop(env_name, None)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.replace(tmp, target)
+    return {"env": env_name, "present": bool(val), "path": str(target)}
 
 
 SAFETY_ENGINE = DeciderRouter()

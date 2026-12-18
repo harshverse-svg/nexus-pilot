@@ -1151,6 +1151,7 @@ class UIAExecutor:
         return items
 
     def resolve_ref(self, ref: str, hwnd: int | None = None) -> UIControlItem | None:
+        """Resolve '#N', '@tN', or natural description ('the search bar', '2nd button') via Freefall scoring."""
         r = ref.strip()
         items = self.snapshot(hwnd=hwnd, fresh=False)
         if not items:
@@ -1161,12 +1162,65 @@ class UIAExecutor:
         if r.startswith("@t"):
             tok = r[1:]
             return next((it for it in items if it.token == tok), None)
-        needle = r.lstrip("@").strip().strip("\"'").lower()
+
+        needle = r.lstrip("@").strip().strip(chr(34) + chr(39)).lower()
+        if not needle:
+            return None
         exact = [it for it in items if it.name.lower() == needle]
         if exact:
-            return exact[0]
-        partial = [it for it in items if needle in it.name.lower()]
-        return partial[0] if partial else None
+            return max(exact, key=lambda c: (1 if c.in_overlay else 0, -c.center[1]))
+
+        role_aliases = {
+            "field": {"edit", "document", "combobox", "search"},
+            "box": {"edit", "document", "combobox", "search"},
+            "input": {"edit", "document", "combobox", "search"},
+            "textbox": {"edit", "document"},
+            "searchbox": {"edit", "search", "combobox"},
+            "bar": {"edit", "search", "combobox"},
+            "button": {"button", "menuitem", "hyperlink"},
+            "link": {"hyperlink", "text"},
+            "tab": {"tabitem", "radiobutton"},
+            "menu": {"menuitem", "menu", "button"},
+        }
+        ordinals = {"first": 1, "1st": 1, "second": 2, "2nd": 2, "third": 3, "3rd": 3, "fourth": 4, "4th": 4, "fifth": 5, "last": -1}
+        stop = {"the", "a", "an", "on", "in", "of", "to", "at", "for", "please", "that", "this", "item", "element", "button", "named", "click"}
+
+        raw_toks = [w[:-1] if len(w) > 3 and w.endswith("s") and not w.endswith("ss") else w for w in re.findall(r"[a-z0-9]+", needle)]
+        ord_idx = next((ordinals[t] for t in raw_toks if t in ordinals), None)
+        wanted_roles: set[str] = set()
+        for t in raw_toks:
+            if t in role_aliases:
+                wanted_roles |= role_aliases[t]
+        content = [t for t in raw_toks if t not in stop and t not in ordinals and t not in role_aliases]
+
+        scored: list[tuple[float, UIControlItem]] = []
+        for it in items:
+            if it.is_password:
+                continue
+            cw = set(re.findall(r"[a-z0-9]+", f"{it.name} {it.value_preview}".lower()))
+            cw_stems = cw | {w[:-1] for w in cw if len(w) > 3 and w.endswith("s")}
+            if content:
+                hit = sum(1 for w in content if w in cw_stems or any(x.startswith(w) or w.startswith(x) for x in cw_stems if len(x) > 2))
+                s = hit / len(content)
+            else:
+                s = 0.55 if wanted_roles else 0.0
+            if wanted_roles:
+                s = s + 0.32 if it.role in wanted_roles else s * 0.45
+            elif it.role in ("button", "hyperlink", "edit", "combobox", "tabitem", "menuitem"):
+                s += 0.08
+            if s >= 0.45:
+                scored.append((min(s, 1.0), it))
+
+        if not scored:
+            return None
+        if ord_idx is None:
+            return max(scored, key=lambda pair: (pair[0], 1 if pair[1].in_overlay else 0, -pair[1].center[1]))[1]
+        best_score = max(p[0] for p in scored)
+        group = sorted((p[1] for p in scored if p[0] >= best_score - 0.15), key=lambda c: (round(c.center[1] / 10), c.center[0]))
+        if not group:
+            return None
+        pos = len(group) - 1 if ord_idx == -1 else ord_idx - 1
+        return group[pos] if 0 <= pos < len(group) else group[0]
 
     def background_invoke(self, item: UIControlItem) -> tuple[bool, str]:
         if os.name != "nt" or auto is None:
@@ -1686,6 +1740,235 @@ class DesktopRuntimeV2:
         _send(x2, y2, MOUSEEVENTF_LEFTUP)
 
 
+
+def _dedupe_stitch(chunks: list[str]) -> str:
+    """Merge overlapping multi-page OCR text chunks without duplicate lines."""
+    lines_out: list[str] = []
+    seen_tail: collections.deque[str] = collections.deque(maxlen=14)
+    for block in chunks:
+        for raw_ln in block.splitlines():
+            clean = " ".join(raw_ln.split()).strip()
+            if not clean:
+                continue
+            low = clean.lower()
+            if low in seen_tail:
+                continue
+            seen_tail.append(low)
+            lines_out.append(clean)
+    return "\\n".join(lines_out)
+
+
+def read_full_document(
+    runtime: DesktopRuntimeV2,
+    *,
+    max_chars: int = 16000,
+    max_scrolls: int = 3,
+) -> dict[str, Any]:
+    """Read complete document/email/webpage text via UIA TextPattern + multi-scroll OCR stitch."""
+    hwnd, _pid, title, proc = Win32WindowInspector.foreground_info()
+    uia_parts: list[str] = []
+    if os.name == "nt" and auto is not None and hwnd:
+        try:
+            with auto.UIAutomationInitializerInThread():
+                root = auto.ControlFromHandle(hwnd)
+                if root is not None:
+                    q = collections.deque([root])
+                    visited = 0
+                    seen_texts: set[str] = set()
+                    while q and visited < 320 and sum(len(s) for s in uia_parts) < max_chars:
+                        ctrl = q.popleft()
+                        visited += 1
+                        try:
+                            if getattr(ctrl, "IsPassword", False):
+                                continue
+                            txt_block = ""
+                            tp = None
+                            try:
+                                tp = ctrl.GetTextPattern()
+                            except Exception:
+                                tp = None
+                            if tp is not None and getattr(tp, "DocumentRange", None) is not None:
+                                txt_block = (tp.DocumentRange.GetText(max_chars) or "").strip()
+                            if not txt_block:
+                                try:
+                                    vp = ctrl.GetValuePattern()
+                                    if vp and vp.Value:
+                                        txt_block = str(vp.Value).strip()
+                                except Exception:
+                                    pass
+                            if txt_block and len(txt_block) > 12 and txt_block not in seen_texts:
+                                seen_texts.add(txt_block)
+                                uia_parts.append(txt_block)
+                            for ch in ctrl.GetChildren():
+                                q.append(ch)
+                        except Exception:
+                            continue
+        except Exception:
+            pass
+
+    joined_uia = "\\n\\n".join(uia_parts)[:max_chars]
+    if len(joined_uia) >= 240:
+        return {
+            "ok": True,
+            "source": "uia_text_pattern",
+            "title": title,
+            "process": proc,
+            "chars": len(joined_uia),
+            "text": joined_uia,
+        }
+
+    # Multi-scroll OCR fallback when webmail/PDF/canvas hides TextPattern
+    ocr_pages: list[str] = []
+    scrolled = 0
+    try:
+        from ..overlay_and_pointing_v2 import OCR_POINTER
+
+        for step_i in range(max_scrolls + 1):
+            frame = runtime.frames.grab_once(force=True)
+            words = OCR_POINTER.ocr_words(frame.to_pil())
+            if words:
+                # Reconstruct visual rows by vertical y bucket
+                rows: dict[int, list[tuple[int, str]]] = {}
+                for w in words:
+                    row_k = int(w["y"] // 18)
+                    rows.setdefault(row_k, []).append((int(w["x"]), str(w["text"])))
+                page_txt = "\\n".join(
+                    " ".join(t for _x, t in sorted(rows[k])) for k in sorted(rows)
+                )
+                ocr_pages.append(page_txt)
+            if step_i < max_scrolls:
+                send_tagged_mouse(frame.width // 2, frame.height // 2, "scroll", dy=650, guard=runtime.interrupt)
+                scrolled += 1
+                time.sleep(0.32)
+        for _ in range(scrolled):
+            send_tagged_mouse(500, 500, "scroll", dy=-650, guard=runtime.interrupt)
+            time.sleep(0.15)
+    except Exception:
+        pass
+
+    stitched = _dedupe_stitch(ocr_pages)[:max_chars]
+    final_txt = stitched if len(stitched) >= len(joined_uia) else joined_uia
+    return {
+        "ok": bool(final_txt),
+        "source": "scroll_ocr_stitch" if len(stitched) >= len(joined_uia) else "uia_partial",
+        "title": title,
+        "process": proc,
+        "scroll_pages": scrolled + 1,
+        "chars": len(final_txt),
+        "text": final_txt,
+    }
+
+
+def _launch_app_if_needed(app_hint: str) -> None:
+    low = app_hint.strip().lower()
+    if not low:
+        return
+    _hwnd, _pid, title, proc = Win32WindowInspector.foreground_info()
+    if low in proc.lower() or low in title.lower():
+        return
+    import subprocess
+    exe_map = {
+        "notepad": "notepad.exe",
+        "wordpad": "write.exe",
+        "word": "winword.exe",
+        "calc": "calc.exe",
+        "calculator": "calc.exe",
+        "edge": "msedge.exe",
+        "chrome": "chrome.exe",
+    }
+    cmd = exe_map.get(low, low)
+    try:
+        subprocess.Popen([cmd], shell=True)
+        time.sleep(0.95)
+    except Exception:
+        try:
+            from . import pc_control
+            pc_control.open_app(app_hint)
+            time.sleep(0.9)
+        except Exception:
+            pass
+
+
+def _paste_clipboard_text(text: str) -> None:
+    """Place UTF-16 text on Win32 clipboard cleanly for ultra-fast Ctrl+V large typing."""
+    if os.name != "nt":
+        return
+    import subprocess
+    ps = "Set-Clipboard -Value ([Console]::In.ReadToEnd())"
+    subprocess.run(
+        ["powershell", "-NoProfile", "-Command", ps],
+        input=text,
+        text=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    send_tagged_combo("ctrl+v")
+
+
+def write_in_app(
+    runtime: DesktopRuntimeV2,
+    *,
+    app: str = "notepad",
+    text: str,
+    new_document: bool = False,
+    field_hint: str = "",
+) -> dict[str, Any]:
+    """Open/focus app or web compose field, place cursor in editor, and type cleanly via Win32 keyboard."""
+    from .safety_and_deciders_v2 import check_shell_or_secret_block
+    blocked, blk_msg = check_shell_or_secret_block(text)
+    if blocked:
+        return {"ok": False, "blocked": True, "reason": blk_msg}
+
+    if app:
+        _launch_app_if_needed(app)
+
+    hwnd, _pid, title, proc = Win32WindowInspector.foreground_info()
+    if new_document and "notepad" in proc.lower():
+        send_tagged_combo("ctrl+n")
+        time.sleep(0.35)
+        hwnd, _pid, title, proc = Win32WindowInspector.foreground_info()
+
+    # Focus target field (explicit field_hint, else Edit/Document editor body)
+    controls = runtime.uia.snapshot(hwnd=hwnd, fresh=True, limit=90)
+    target_el: UIControlItem | None = None
+    if field_hint:
+        target_el = runtime.uia.resolve_ref(f"@\"{field_hint}\"", hwnd=hwnd)
+    if target_el is None:
+        editors = [c for c in controls if c.role in ("document", "edit") and not c.is_password]
+        if editors:
+            target_el = max(editors, key=lambda c: (c.rect[2] - c.rect[0]) * (c.rect[3] - c.rect[1]))
+
+    if target_el is not None:
+        send_tagged_mouse(target_el.center[0], target_el.center[1], "click", guard=runtime.interrupt)
+        time.sleep(0.12)
+
+    try:
+        from ..overlay_and_pointing_v2 import OVERLAY
+        OVERLAY.apply_dsl(f'card 24 24 "Typing in {proc or app} ({len(text)} chars) - Esc x2 to stop" @typing_hud color=cyan')
+    except Exception:
+        pass
+
+    try:
+        if len(text) > 900:
+            _paste_clipboard_text(text)
+        else:
+            send_tagged_text(text, gap_s=0.008)
+    finally:
+        try:
+            from ..overlay_and_pointing_v2 import OVERLAY
+            OVERLAY.apply_dsl("erase @typing_hud")
+        except Exception:
+            pass
+
+    return {
+        "ok": True,
+        "app": proc or app,
+        "title": title,
+        "chars_typed": len(text),
+        "method": "clipboard_paste_fast" if len(text) > 900 else "win32_unicode_keystrokes",
+    }
+
+
 RUNTIME = DesktopRuntimeV2()
 
 TOOLS: list[dict[str, Any]] = [
@@ -1721,6 +2004,37 @@ TOOLS: list[dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "desktop_read_document",
+            "description": "Read the ENTIRE visible document, email thread, or webpage (not just cropped snippet) using UIA TextPattern plus multi-scroll OCR stitching.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "max_chars": {"type": "integer"},
+                    "max_scrolls": {"type": "integer"},
+                },
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "desktop_write_in_app",
+            "description": "Open or focus an app (e.g. Notepad, Word, Edge/Chrome mail compose), focus the actual editor pane or named field, and type complete multi-line text using real Win32 keyboard input.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "app": {"type": "string", "description": "App name e.g. notepad, msedge, winword, or empty for active window"},
+                    "text": {"type": "string", "description": "Full text or letter/application/code to type"},
+                    "new_document": {"type": "boolean", "description": "Open fresh tab/document (Ctrl+N) first in Notepad"},
+                    "field_hint": {"type": "string", "description": "Optional field label such as Subject, To, Search, or Message Body"},
+                },
+                "required": ["text"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "desktop_telemetry",
             "description": "Return p50/p95 millisecond statistics for the six action clocks (observation, transport, inference, dispatch, app_response, feedback).",
             "parameters": {"type": "object", "properties": {}},
@@ -1746,6 +2060,26 @@ def run(name: str, args: dict[str, Any], said: str = "") -> str | dict[str, Any]
                 "masked_passwords": obs["masked_passwords"],
                 "controls": obs["controls"][:45],
             },
+            ensure_ascii=False,
+        )
+    if name == "desktop_read_document":
+        return json.dumps(
+            read_full_document(
+                RUNTIME,
+                max_chars=int(args.get("max_chars", 16000)),
+                max_scrolls=int(args.get("max_scrolls", 3)),
+            ),
+            ensure_ascii=False,
+        )
+    if name == "desktop_write_in_app":
+        return json.dumps(
+            write_in_app(
+                RUNTIME,
+                app=str(args.get("app", "")),
+                text=str(args["text"]),
+                new_document=bool(args.get("new_document", False)),
+                field_hint=str(args.get("field_hint", "")),
+            ),
             ensure_ascii=False,
         )
     if name == "desktop_telemetry":

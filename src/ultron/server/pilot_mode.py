@@ -331,7 +331,27 @@ def _label(cmd: str, a: dict[str, Any]) -> str:
     return "" if cmd == "type" else a.get("text", "")
 
 
-def run(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915  -> Iterator[str]
+def run(conv: str, said: str, run_tool=None):  # noqa: ANN001
+    """Execute via Set-of-Marks Visual VLM Orchestrator v2 (NVIDIA NIM + Freefall Grounding)."""
+    if not _RUN.acquire(blocking=False):
+        yield "I'm already driving the desktop. Press Esc twice to stop me first."
+        return
+    try:
+        from ultron.live_mcp_and_bridge_v2 import ORCHESTRATOR
+        STATE.update(step=1, since=time.time(), status="visual driving")
+        res = ORCHESTRATOR.run_blocking(said, max_turns=12)
+        STATE.update(
+            step=res.turn,
+            took=round(time.time() - STATE["since"], 1),
+            status=res.status,
+            at=time.time(),
+        )
+        yield res.summary or "Done."
+    finally:
+        _RUN.release()
+
+
+def _legacy_run_v1(conv: str, said: str, run_tool=None):  # noqa: ANN001, PLR0912, PLR0915
     """Do the request, yielding what Ultron says. Ends on done, Esc twice or a nudge."""
     from ultron.server import desktop_control, ultron_brain
 

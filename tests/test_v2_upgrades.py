@@ -183,3 +183,39 @@ def test_fastapi_v2_routes(tmp_path: Path) -> None:
     r_tel = client.get("/v1/ultron/v2/telemetry")
     assert r_tel.status_code == 200
     assert client.get("/v1/ultron/v2/state", headers={"Origin": "https://evil.example"}).status_code == 403
+
+
+def test_som_visual_freefall_matcher_and_key_slots(tmp_path: Path) -> None:
+    os.environ["OPENJARVIS_HOME"] = str(tmp_path)
+    from PIL import Image
+    from ultron.overlay_and_pointing_v2 import render_som_annotated_frame
+    from ultron.server.desktop_runtime_v2 import RUNTIME, UIControlItem
+    from ultron.server.safety_and_deciders_v2 import key_slots_status
+    from ultron.live_mcp_and_bridge_v2 import ultron_v2_router
+    from fastapi import FastAPI
+
+    img = Image.new("RGB", (800, 600), (24, 28, 36))
+    items = [
+        UIControlItem(index=1, token="t1", role="edit", name="Search Google or type a URL", rect=(120, 40, 620, 80), center=(370, 60), hwnd=1),
+        UIControlItem(index=2, token="t2", role="button", name="Compose", rect=(20, 120, 140, 160), center=(80, 140), hwnd=1),
+    ]
+    data_url, legend = render_som_annotated_frame(img, items, 800, 600)
+    assert data_url.startswith("data:image/jpeg;base64,")
+    assert len(legend) == 2 and legend[0][0] == 1
+
+    RUNTIME.uia._items = items
+    RUNTIME.uia._bound_hwnd = 1
+    RUNTIME.uia._snapshot_t = time.monotonic() + 30.0
+    matched = RUNTIME.uia.resolve_ref("the search field", hwnd=1)
+    assert matched is not None and matched.token == "t1"
+
+    slots = key_slots_status()
+    assert any(s["env"] == "NVIDIA_API_KEY" for s in slots)
+    assert any(s["env"] == "GEMINI_API_KEY" and not s["required"] for s in slots)
+
+    app = FastAPI()
+    app.include_router(ultron_v2_router)
+    client = TestClient(app, base_url="http://127.0.0.1")
+    rk = client.get("/v1/ultron/v2/keys")
+    assert rk.status_code == 200
+    assert "slots" in rk.json()

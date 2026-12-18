@@ -399,12 +399,10 @@ _GUARD_INTRO = (
     "Ultron's browser. "
 )
 _GUARD_DESKTOP = (
-    "For any desktop app, a page in the user's own browser (Edge/Chrome, e.g. after open_website) "
-    "or a browser's own pop-ups/prompts, use desktop_elements then desktop_click "
-    "(real mouse), desktop_type and desktop_keys (real keyboard): so you CAN see and use the user's own "
-    "Edge/Chrome, signed in as them; never say you can't. Never say something isn't on the "
-    "screen before looking with desktop_elements in this turn. If what the user named isn't "
-    "there, say so in one sentence and stop: don't press keys, go back or search to hunt for it. "
+    "You CAN see and control any Windows desktop app or the user's signed-in Edge/Chrome browser. "
+    "When the user asks to write a letter, application, note, or code into Notepad/Word/an email box, use desktop_write_in_app (it opens/focuses the editor cleanly and types via Win32 keyboard). "
+    "When the user asks to read a whole email, document, or article on screen, call desktop_read_document (never stop at a short preview). "
+    "For visual webpage searching, clicking icons/links, or multi-step screen driving, use pilot_v2_delegate (Set-of-Marks VLM + OCR) or desktop_observe_live + desktop_click/type. "
 )
 _GUARD_CORE_TOOLS = (
     "You also have memory (remember, recall, forget), reminders (set_reminder, list_reminders, cancel_reminder), "
@@ -1528,7 +1526,14 @@ def reply_events(conv: str, messages: list[dict[str, Any]]):
 
     from ultron.server import pilot_mode
 
-    if pilot_mode.active() and desktop_control_enabled():
+    _visual_task_rx = re.compile(
+        r"(?:write\s+(?:a|an|this|the|me)?\s*(?:application|letter|essay|note|email|code|poem|story|message)\s+(?:in|on)\s+notepad"
+        r"|type\s+.+\s+(?:in|on)\s+(?:notepad|word|editor)"
+        r"|read\s+(?:the\s+)?(?:whole|full|entire|complete)\s+(?:email|mail|message|page|article|document)"
+        r"|(?:on|in)\s+(?:website|webpage|page|youtube|amazon|flipkart|google|gmail|outlook|chrome|edge)\s+.{0,40}(?:search|click|open|select|play|fill|reply|send))",
+        re.I,
+    )
+    if desktop_control_enabled() and (pilot_mode.active() or _visual_task_rx.search(last)):
         yield from pilot_mode.run(conv, last)
         return
 
