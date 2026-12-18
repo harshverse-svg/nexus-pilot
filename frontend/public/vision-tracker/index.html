@@ -1,0 +1,77 @@
+<!doctype html>
+<meta charset="utf-8" />
+<title>Ultron vision tracker</title>
+<script type="module">
+  // Hand gestures and object detection for Vision mode (Google MediaPipe, Apache-2.0).
+  // This page runs in a sandboxed, opaque-origin iframe: the code it loads from the CDN
+  // can never call Ultron's API or touch the camera. The HUD posts it frames
+  // (ImageBitmap) and gets back plain numbers: hand points, gesture names, object boxes.
+  // ponytail: no face mesh or body pose on screen; the vision model judges makeup and
+  // posture from the frame you ask about. Add them back only for live coaching.
+  const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.4.0';
+  const M = 'https://storage.googleapis.com/mediapipe-models';
+  const say = (msg) => parent.postMessage(msg, '*');
+  try {
+    const { FilesetResolver, GestureRecognizer, ObjectDetector } = await import(`${MP}/vision_bundle.mjs`);
+    const files = await FilesetResolver.forVisionTasks(`${MP}/wasm`);
+    let delegate = 'GPU';
+    const make = async (Task, path, extra) => {
+      const opts = (d) => ({ baseOptions: { modelAssetPath: `${M}/${path}`, delegate: d }, runningMode: 'VIDEO', ...extra });
+      try {
+        return await Task.createFromOptions(files, opts('GPU'));
+      } catch {
+        delegate = 'CPU'; // no WebGL here: slower, still works
+        return Task.createFromOptions(files, opts('CPU'));
+      }
+    };
+    const [hands, objects] = await Promise.all([
+      make(GestureRecognizer, 'gesture_recognizer/gesture_recognizer/float16/1/gesture_recognizer.task', {
+        numHands: 2,
+        minHandDetectionConfidence: 0.6,
+        minHandPresenceConfidence: 0.6,
+        minTrackingConfidence: 0.6,
+      }),
+      make(ObjectDetector, 'object_detector/efficientdet_lite0/int8/1/efficientdet_lite0.tflite', {
+        scoreThreshold: 0.45,
+        maxResults: 4,
+        categoryDenylist: ['person'],
+      }),
+    ]);
+    const pairs = GestureRecognizer.HAND_CONNECTIONS.map((c) => [c.start, c.end]);
+    say({ type: 'ready', links: { hand: pairs }, delegate });
+    const r4 = (v) => Math.round(v * 1e4) / 1e4;
+    let last = 0;
+    let n = 0;
+    addEventListener('message', (e) => {
+      if (e.source !== parent || !(e.data?.frame instanceof ImageBitmap)) return;
+      const f = e.data.frame;
+      const t = Math.max(performance.now(), last + 1); // timestamps must keep rising
+      last = t;
+      try {
+        const h = hands.recognizeForVideo(f, t);
+        const out = {
+          type: 'marks',
+          hands: h.landmarks.map((l, i) => ({
+            pts: l.map((p) => [r4(p.x), r4(p.y)]),
+            gesture: h.gestures[i]?.[0]?.categoryName ?? 'None',
+            score: r4(h.gestures[i]?.[0]?.score ?? 0),
+          })),
+        };
+        if (n++ % 3 === 0) {
+          // objects every third frame: they move slower than fingers
+          out.objects = objects.detectForVideo(f, t).detections.map((d) => ({
+            label: d.categories[0]?.categoryName ?? '',
+            score: r4(d.categories[0]?.score ?? 0),
+            box: [r4(d.boundingBox.originX / f.width), r4(d.boundingBox.originY / f.height),
+              r4(d.boundingBox.width / f.width), r4(d.boundingBox.height / f.height)],
+          }));
+        }
+        say(out);
+      } finally {
+        f.close();
+      }
+    });
+  } catch (err) {
+    say({ type: 'error', text: String(err?.message ?? err).slice(0, 200) });
+  }
+</script>

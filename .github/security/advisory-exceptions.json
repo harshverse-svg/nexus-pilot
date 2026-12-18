@@ -1,0 +1,101 @@
+{
+  "schema": 1,
+  "exceptions": [
+    {
+      "lockfile": "frontend/src-tauri/Cargo.lock",
+      "package": "glib",
+      "version": "0.18.5",
+      "advisories": [
+        "RUSTSEC-2024-0429"
+      ],
+      "reason": "Tauri 2.12's Linux GTK3 stack requires glib 0.18; the fix starts at 0.20. Tauri 2.13 moves to gtk 0.19 and glib 0.22, but that is a desktop framework upgrade (Rust crates, npm CLI and API, WebKitGTK bindings) that needs its own Linux build validation, not part of this review. Ultron does not directly use VariantStrIter. Remove this exception once the desktop app moves to Tauri 2.13 or later.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2024-0429.html",
+      "expires": "2027-03-10"
+    },
+    {
+      "lockfile": "uv.lock",
+      "package": "diskcache",
+      "version": "5.6.3",
+      "only_parents": {
+        "dspy": "3.5.0"
+      },
+      "advisories": [
+        "GHSA-w8v5-vhqr-4h9v",
+        "PYSEC-2026-2447"
+      ],
+      "reason": "No patched DiskCache release exists (5.6.3 is still the latest), and DSPy 3.5.0, its only locked parent and the latest DSPy release, still requires it. Ultron loads DSPy lazily and disables the disk cache before constructing or running any optimizer, retaining only memory caching. Tests reject SDKs without these cache controls. This exact dependency remains tracked until upstream patches or removes it.",
+      "upstream": "https://github.com/advisories/GHSA-w8v5-vhqr-4h9v",
+      "expires": "2027-03-10"
+    },
+    {
+      "lockfile": "uv.lock",
+      "package": "orjson",
+      "version": "3.11.7",
+      "advisories": [
+        "PYSEC-2026-4403",
+        "PYSEC-2026-4405",
+        "PYSEC-2026-4406"
+      ],
+      "reason": "No fixed orjson release exists: every release through 3.13.0, the latest, carries these advisories, and 3.12+ adds one more, so an update cannot clear them. Ultron does not import orjson; it is locked only through the optional learning-dspy extra (DSPy 3.5.0) and the optional openhands extra (openhands-sdk via lmnr tracing), so the core install does not include it. The serializer overflow is still reachable when those extras serialize untrusted model output, so this short exception must be removed as soon as a patched release ships.",
+      "upstream": "https://pypi.org/pypi/orjson/3.11.7/json",
+      "expires": "2027-01-11"
+    },
+    {
+      "lockfile": "uv.lock",
+      "package": "setuptools",
+      "version": "80.10.2",
+      "advisories": [
+        "GHSA-h35f-9h28-mq5c",
+        "GHSA-xmj3-9gf7-h52w",
+        "PYSEC-2026-3447"
+      ],
+      "reason": "vLLM releases 0.32 through 0.35 still require Setuptools below 81 on Python 3.12+. These findings affect source-distribution construction and the legacy Windows wheel installer. Ultron does not expose either API to untrusted archives; its build uses isolated Hatch/Maturin tooling. Forcing Setuptools 84 would violate the upstream GPU package requirements. Re-review this build-tool exception before expiry.",
+      "upstream": "https://pypi.org/pypi/vllm/0.32.0/json",
+      "expires": "2027-03-10"
+    },
+    {
+      "lockfile": "frontend/src-tauri/Cargo.lock",
+      "package": "proc-macro-error",
+      "version": "1.0.4",
+      "advisories": [
+        "RUSTSEC-2024-0370"
+      ],
+      "reason": "glib-macros and gtk3-macros 0.18, required by Tauri 2.12's GTK3 stack, depend on this procedural macro crate. This is a maintenance-only notice. Tauri 2.13's gtk 0.19 stack drops it; remove this exception together with the glib one once the desktop app moves to Tauri 2.13 or later.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2024-0370.html",
+      "expires": "2027-03-10"
+    },
+    {
+      "lockfile": "frontend/src-tauri/Cargo.lock",
+      "package": "zvariant",
+      "version": "5.12.0",
+      "advisories": [
+        "RUSTSEC-2026-0370"
+      ],
+      "reason": "zbus 5 (required by the latest tauri-plugin-notification and tauri-plugin-single-instance releases) and zbus 4 (required by keyring 3 through secret-service 4, the OS credential-store backend) still use the standalone zvariant crate. This maintenance-only notice reflects its move into zbus 6; removing it requires those plugins to move to zbus 6 and a separate credential-backend migration.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0370.html",
+      "expires": "2027-03-10"
+    },
+    {
+      "lockfile": "frontend/src-tauri/Cargo.lock",
+      "package": "zbus_names",
+      "version": "4.3.2",
+      "advisories": [
+        "RUSTSEC-2026-0371"
+      ],
+      "reason": "zbus 5 (required by the latest tauri-plugin-notification and tauri-plugin-single-instance releases) and zbus 4 (required by keyring 3 through secret-service 4) still use the standalone zbus_names crate. This is a maintenance-only migration notice; retain the working credential backend until a separately validated zbus 6 migration.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0371.html",
+      "expires": "2027-03-10"
+    },
+    {
+      "lockfile": "frontend/src-tauri/Cargo.lock",
+      "package": "zvariant_derive",
+      "version": "5.12.0",
+      "advisories": [
+        "RUSTSEC-2026-0372"
+      ],
+      "reason": "zbus 5 and zbus 4, still required by the latest Tauri notification and single-instance plugins and by the keyring 3 credential backend, use these standalone derive macros. This is a maintenance-only migration notice, not a vulnerability; changing the backend requires separate credential persistence validation.",
+      "upstream": "https://rustsec.org/advisories/RUSTSEC-2026-0372.html",
+      "expires": "2027-03-10"
+    }
+  ]
+}
