@@ -240,12 +240,33 @@ def test_pilot_preopen_esc_abort_and_v4_speed(tmp_path: Path) -> None:
 
     # 1. Verify _pre_open_for_goal opens YouTube search directly (mock webbrowser so CI does not launch Chrome)
     opened_urls: list[str] = []
-    with patch("webbrowser.open", side_effect=lambda u: opened_urls.append(u) or True), patch("time.sleep"):
+    from ultron.server.desktop_runtime_v2 import parse_pilot_line
+    from ultron.server import ultron_brain
+
+    with patch("webbrowser.open", side_effect=lambda u: opened_urls.append(u) or True), patch("time.sleep"), patch("os.startfile", create=True) as mock_sf:
         msg_yt = _pre_open_for_goal("open youtube and play techwiser video")
         assert msg_yt is not None and any("youtube.com/results?search_query=techwiser+video" in u for u in opened_urls)
         opened_urls.clear()
+        msg_yt2 = _pre_open_for_goal("play music on youtube play it")
+        assert msg_yt2 is not None and any("youtube.com/results?search_query=music" in u for u in opened_urls)
+        opened_urls.clear()
+        msg_sp = _pre_open_for_goal("play music in spotify from my liked songs")
+        assert msg_sp is not None and (
+            any("collection/tracks" in u for u in opened_urls)
+            or any("spotify:collection:tracks" in str(c) for c in mock_sf.call_args_list)
+        )
+        opened_urls.clear()
         msg_news = _pre_open_for_goal("search latest news")
         assert msg_news is not None and any("news.google.com" in u for u in opened_urls)
+
+    # Scroll commands + instant media play/pause verification
+    p_down = parse_pilot_line("scroll down")
+    p_up = parse_pilot_line("scroll up")
+    assert p_down is not None and p_down.verb == "scroll" and p_down.args["dy"] > 0
+    assert p_up is not None and p_up.verb == "scroll" and p_up.args["dy"] < 0
+    with patch.object(ultron_brain, "_run_tool", return_value="Done: play pause.") as mock_tool:
+        ans_pause = ultron_brain._instant("test-conv", "pause spotify")
+        assert ans_pause == "Done: play pause." and mock_tool.call_args[0][1] == "media_control" 
 
     # 2. Verify _open_target invokes pc_control.run("open_app") safely (never AttributeError)
     called_apps: list[str] = []

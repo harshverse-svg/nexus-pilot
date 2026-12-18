@@ -1201,10 +1201,10 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
         lambda m: ("media_control", {"action": "mute"}),
     ),
     (
-        # The media key also pauses a web video with sound (YouTube, a Facebook reel).
+        # The media key also pauses a web video with sound (YouTube, Spotify, a Facebook reel).
         re.compile(
-            r"(pause|play|resume|unpause)( it| this| that| the)?"
-            r"( music| song| video| media| reel)?( again)?",
+            r"(pause|play|resume|unpause|toggle|play or pause|pause or play)( it| this| that| the| my)?"
+            r"( music| song| songs| track| video| media| reel| youtube| spotify| playback)?( on youtube| on spotify| now| right now| again)?",
             re.I,
         ),
         lambda m: ("media_control", {"action": "play_pause"}),

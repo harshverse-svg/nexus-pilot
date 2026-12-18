@@ -337,11 +337,51 @@ class Win32WindowInspector:
     """Fast Win32 window queries (foreground HWND/PID/title, rects, occlusion)."""
 
     @staticmethod
-    def foreground_info() -> tuple[int, int, str, str]:
+    def _is_own_window(hwnd: int) -> bool:
+        if os.name != "nt" or not hwnd:
+            return False
+        user32 = ctypes.windll.user32
+        pid = wt.DWORD(0)
+        user32.GetWindowThreadProcessId(wt.HWND(hwnd), ctypes.byref(pid))
+        if int(pid.value) == os.getpid():
+            return True
+        n = user32.GetWindowTextLengthW(wt.HWND(hwnd))
+        if n > 0:
+            buf = ctypes.create_unicode_buffer(min(128, n + 1))
+            user32.GetWindowTextW(wt.HWND(hwnd), buf, len(buf))
+            low_t = buf.value.strip().lower()
+            if low_t in ("ultron", "nexus pilot", "ultron — personal ai"):
+                return True
+            if ("localhost:5174" in low_t or "127.0.0.1:5174" in low_t) and "ultron" in low_t:
+                return True
+        return False
+
+    @staticmethod
+    def foreground_info(skip_ours: bool = True) -> tuple[int, int, str, str]:
         if os.name != "nt":
             return 0, 0, "", ""
         user32 = ctypes.windll.user32
         hwnd = int(user32.GetForegroundWindow() or 0)
+        if skip_ours and (not hwnd or Win32WindowInspector._is_own_window(hwnd)):
+            found: list[int] = []
+            enum_proc = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+            def _cb(h: int, _lp: int) -> bool:
+                if (
+                    user32.IsWindowVisible(h)
+                    and not user32.IsIconic(h)
+                    and user32.GetWindowTextLengthW(h) > 0
+                    and not (user32.GetWindowLongW(h, -20) & 0x80)
+                    and not Win32WindowInspector._is_own_window(h)
+                ):
+                    found.append(int(h))
+                    return False
+                return True
+
+            cb_ref = enum_proc(_cb)
+            user32.EnumWindows(cb_ref, 0)
+            if found:
+                hwnd = found[0]
         if not hwnd:
             return 0, 0, "", ""
         pid = wt.DWORD(0)
@@ -1093,6 +1133,41 @@ class UIAExecutor:
             return []
 
         items: list[UIControlItem] = []
+        try:
+            from . import desktop_control as _dc
+
+            with auto.UIAutomationInitializerInThread():
+                win = auto.ControlFromHandle(target)
+                if win is not None:
+                    dc_els = _dc._snapshot(win, fresh=True, unnamed=True)
+                    for idx_dc, el in enumerate(dc_els[:limit], 1):
+                        raw_key = f"{target}:{el.type}:{el.name}:{el.x}:{el.y}"
+                        tok = "t" + hashlib.sha1(raw_key.encode("utf-8")).hexdigest()[:6]
+                        hw = el.w or 12
+                        hh = el.h or 12
+                        items.append(
+                            UIControlItem(
+                                index=idx_dc,
+                                token=tok,
+                                role=(el.type or "control").lower(),
+                                name="[REDACTED]" if el.password else (el.name or "")[:80],
+                                rect=(el.x - hw // 2, el.y - hh // 2, el.x + hw // 2, el.y + hh // 2),
+                                center=(el.x, el.y),
+                                hwnd=target,
+                                in_overlay=False,
+                                is_password=bool(el.password),
+                                value_preview="",
+                            )
+                        )
+                    if items:
+                        with self._lock:
+                            self._items = items
+                            self._snapshot_t = time.monotonic()
+                            self._bound_hwnd = target
+                        return items
+        except Exception:
+            items = []
+
         overlay_roles = {"Menu", "MenuItem", "ToolTip", "Window", "Pane"}
         try:
             with auto.UIAutomationInitializerInThread():
@@ -1389,6 +1464,11 @@ def parse_pilot_line(line: str) -> ParsedCommand | None:
             return ParsedCommand(verb="press_el", args={"ref": rest}, raw_line=s)
         return ParsedCommand(verb="press", args={"combo": _unquote(rest)}, raw_line=s)
     if verb == "scroll":
+        low_r = rest.lower()
+        if "up" in low_r and not re.search(r"\d", low_r):
+            return ParsedCommand(verb="scroll", args={"x": 500.0, "y": 500.0, "dx": 0.0, "dy": -420.0}, raw_line=s)
+        if "down" in low_r and not re.search(r"\d", low_r):
+            return ParsedCommand(verb="scroll", args={"x": 500.0, "y": 500.0, "dx": 0.0, "dy": 420.0}, raw_line=s)
         nums = re.findall(r"-?\d+(?:\.\d+)?", rest)
         if len(nums) >= 4:
             return ParsedCommand(
@@ -1571,10 +1651,11 @@ class DesktopRuntimeV2:
                 try:
                     from ..overlay_and_pointing_v2 import OCR_POINTER
                     q_lbl = ref_raw.lstrip("@").strip().strip(chr(34) + chr(39))
-                    ocr_hit = OCR_POINTER.find_target(frame.to_pil(), q_lbl)
+                    ocr_pil = frame.to_pil()
+                    ocr_hit = OCR_POINTER.find_target(ocr_pil, q_lbl)
                     if ocr_hit is not None:
-                        norm_x = round((ocr_hit["cx"] * 1000.0) / max(1, frame.width), 1)
-                        norm_y = round((ocr_hit["cy"] * 1000.0) / max(1, frame.height), 1)
+                        norm_x = round((ocr_hit["cx"] * 1000.0) / max(1, ocr_pil.width), 1)
+                        norm_y = round((ocr_hit["cy"] * 1000.0) / max(1, ocr_pil.height), 1)
                 except Exception:
                     pass
             if el_item is None and norm_x is None:
@@ -1686,6 +1767,13 @@ class DesktopRuntimeV2:
         norm_x: float | None,
         norm_y: float | None,
     ) -> None:
+        focus_hwnd = (el_item.hwnd if el_item else 0) or self._bound_hwnd or frame.front_hwnd
+        if focus_hwnd and os.name == "nt":
+            try:
+                from . import desktop_control as _dc
+                _dc.focus(focus_hwnd)
+            except Exception:
+                pass
         if norm_x is not None and norm_y is not None:
             px = int((norm_x * frame.width) / 1000.0)
             py = int((norm_y * frame.height) / 1000.0)
