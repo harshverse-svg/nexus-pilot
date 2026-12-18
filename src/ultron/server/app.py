@@ -487,9 +487,14 @@ def create_app(
     from ultron.server.ultron_brain import ultron_router
 
     app.include_router(ultron_router)
+    from ultron.live_mcp_and_bridge_v2 import ultron_v2_router
+    from ultron.automation_engine_v2 import AUTOMATIONS, automation_v2_router
+    app.include_router(ultron_v2_router)
+    app.include_router(automation_v2_router)
     ultron_voice.warm()  # first spoken reply otherwise waits on scipy's import
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
     assistant_tools.start()  # reminders + daily morning brief
+    AUTOMATIONS.start()
     include_all_routes(app)
 
     # Restore SendBlue channel bindings from database on startup

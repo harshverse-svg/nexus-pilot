@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { useNavigate } from 'react-router';
-import { ChevronDown, Crosshair, Eye, History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
+import { ChevronDown, Crosshair, Eye, History, Mic, MicOff, Send, Settings2, SlidersHorizontal, Square, X } from 'lucide-react';
+import { UltronUpgradePanel } from '../components/UltronUpgradePanel';
 import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
 import { checkLink, fetchHistory, hub, isSynced, listenOnce, loadLink, logTurn, onPhone, saveLink, speakNative, stopNative, type PhoneLink } from '../lib/phone';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
@@ -253,6 +254,7 @@ export function UltronPage() {
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
   const [showSettings, setShowSettings] = useState(false);
+  const [showRuntimeV2, setShowRuntimeV2] = useState(false);
   // First run: the setup tour (step VOICE records the owner's voice). null = closed.
   const [tour, setTour] = useState<number | null>(() =>
     // The tour is about the PC (and records your voice in the browser): not on the phone.
@@ -1439,6 +1441,15 @@ export function UltronPage() {
           <button className="jv-icon" onClick={openActions} aria-label="Activity log" title="Everything Ultron did">
             <History size={18} />
           </button>
+          <button
+            className={`jv-icon ${showRuntimeV2 ? 'jv-icon-on' : ''}`}
+            onClick={() => setShowRuntimeV2((v) => !v)}
+            aria-label="Automation & Runtime v2"
+            aria-pressed={showRuntimeV2}
+            title="Desktop Runtime v2, Automations, Macro Recorder & Six-Clock Telemetry"
+          >
+            <SlidersHorizontal size={18} />
+          </button>
           <button className="jv-icon" onClick={() => setShowSettings(true)} aria-label="Settings">
             <Settings2 size={18} />
           </button>
@@ -1755,6 +1766,25 @@ export function UltronPage() {
               </button>
             </p>
           </section>
+        </div>
+      )}
+      {showRuntimeV2 && (
+        <div className="jv-scrim" onClick={() => setShowRuntimeV2(false)}>
+          <aside
+            className="jv-drawer"
+            role="dialog"
+            aria-label="Ultron Desktop Runtime v2 & Automations"
+            style={{ width: 'min(94vw, 680px)', maxWidth: '680px', overflowY: 'auto' }}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="jv-drawer-head">
+              <h2>Runtime v2 &amp; Automations</h2>
+              <button className="jv-icon" onClick={() => setShowRuntimeV2(false)} aria-label="Close Runtime v2">
+                <X size={18} />
+              </button>
+            </div>
+            <UltronUpgradePanel baseUrl={hub()} getHeaders={authHeaders} />
+          </aside>
         </div>
       )}
       {showSettings && (

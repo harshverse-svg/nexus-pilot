@@ -491,6 +491,25 @@ def _modules() -> tuple[Any, ...]:
         from ultron.server import desktop_control
 
         modules.insert(2, desktop_control)
+    try:
+        from ultron import (
+            automation_engine_v2,
+            live_mcp_and_bridge_v2,
+            overlay_and_pointing_v2,
+            voice_workflows_routines_v2,
+        )
+        from ultron.server import desktop_runtime_v2, safety_and_deciders_v2
+
+        modules.extend([
+            desktop_runtime_v2,
+            safety_and_deciders_v2,
+            overlay_and_pointing_v2,
+            voice_workflows_routines_v2,
+            live_mcp_and_bridge_v2,
+            automation_engine_v2,
+        ])
+    except Exception:
+        pass
     if _bugbounty_enabled():
         from ultron.server import bugbounty
 
@@ -1279,6 +1298,14 @@ _INSTANT: list[tuple[re.Pattern[str], Any]] = [
 
 
 def _instant(conv: str, said: str) -> str | None:
+    try:
+        from ultron.voice_workflows_routines_v2 import INSTANT_V2
+
+        fast_v2 = INSTANT_V2.match(said)
+        if fast_v2 and fast_v2.get("handled"):
+            return str(fast_v2.get("reason") or f"Done ({fast_v2.get('action')}).")
+    except Exception:
+        pass
     text = _FILLER.sub("", said.strip())
     for pat, act in _INSTANT:
         m = pat.fullmatch(text)

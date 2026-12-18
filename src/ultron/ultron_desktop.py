@@ -135,10 +135,15 @@ _CHILDREN: list[subprocess.Popen] = []
 
 def _is_ultron(port: int) -> bool:
     try:
-        return (
+        has_speech = (
             "available"
             in httpx.get(f"http://127.0.0.1:{port}/v1/speech/health", timeout=2).json()
         )
+        if not has_speech:
+            return False
+        if os.environ.get("ULTRON_V2_ISOLATE", "1") != "0":
+            return httpx.get(f"http://127.0.0.1:{port}/v1/ultron/v2/state", timeout=1.5).status_code == 200
+        return True
     except (httpx.HTTPError, ValueError, TypeError):
         return False
 

@@ -87,6 +87,11 @@ class MCPServer:
             rate_limiter=rate_limiter,
             agent_id=agent_id or _MCP_AGENT_ID,
         )
+        try:
+            from ultron.live_mcp_and_bridge_v2 import DesktopMCPExtension
+            DesktopMCPExtension.register_into(self)
+        except Exception as exc:
+            logger.debug("DesktopMCPExtension skipped: %s", exc)
 
     @staticmethod
     def _auto_discover_tools(
