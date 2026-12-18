@@ -77,8 +77,8 @@ class FasterWhisperBackend(SpeechBackend):
         )
         return fallback
 
-    def _ensure_model(self) -> WhisperModel:
-        """Lazy-load the Whisper model on first use."""
+    def _ensure_model(self, *, local_only: bool = False) -> WhisperModel:
+        """Lazy-load the Whisper model on first use, preferring the local cache."""
         if self._model is None:
             if WhisperModel is None:
                 self._last_error = (
@@ -87,11 +87,21 @@ class FasterWhisperBackend(SpeechBackend):
                 )
                 raise ImportError(self._last_error)
             compute_type = self._resolve_compute_type()
-            self._model = WhisperModel(
-                self._model_size,
-                device=self._device,
-                compute_type=compute_type,
-            )
+            try:
+                self._model = WhisperModel(
+                    self._model_size,
+                    device=self._device,
+                    compute_type=compute_type,
+                    local_files_only=True,
+                )
+            except Exception:
+                if local_only:
+                    raise
+                self._model = WhisperModel(
+                    self._model_size,
+                    device=self._device,
+                    compute_type=compute_type,
+                )
         self._last_error = None
         return self._model
 
@@ -159,9 +169,9 @@ class FasterWhisperBackend(SpeechBackend):
         )
 
     def health(self) -> bool:
-        """Check if model is loaded or loadable."""
+        """Check if model is loaded or loadable from local cache without blocking boot."""
         try:
-            self._ensure_model()
+            self._ensure_model(local_only=True)
             return True
         except Exception as exc:
             self._last_error = str(exc)

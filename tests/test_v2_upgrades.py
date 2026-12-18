@@ -219,3 +219,24 @@ def test_som_visual_freefall_matcher_and_key_slots(tmp_path: Path) -> None:
     rk = client.get("/v1/ultron/v2/keys")
     assert rk.status_code == 200
     assert "slots" in rk.json()
+
+
+if __name__ == "__main__":
+    import inspect
+    passed = 0
+    for name in (
+        "test_safety_antievade_and_cost_evaluator",
+        "test_runtime_modes_telemetry_and_overlay",
+        "test_automations_rollback_semantic_and_mcp",
+        "test_fastapi_v2_routes",
+        "test_som_visual_freefall_matcher_and_key_slots",
+    ):
+        fn = globals()[name]
+        if "tmp_path" in inspect.signature(fn).parameters:
+            with tempfile.TemporaryDirectory() as td:
+                fn(Path(td))
+        else:
+            fn()
+        print(f"PASS: {name}")
+        passed += 1
+    print(f"ALL_V2_TESTS_PASSED={passed}/5")

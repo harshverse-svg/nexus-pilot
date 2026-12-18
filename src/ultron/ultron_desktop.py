@@ -244,7 +244,13 @@ def ensure_services() -> None:
             )
         )
     for _ in range(180):
-        if _port_open(20128) and _port_open(port):
+        omni_ok = (not _uses_local_omniroute()) or _port_open(20128)
+        if omni_ok and _port_open(port):
+            for _ in range(40):
+                if _port_open(HUD_PORT):
+                    return
+                time.sleep(0.5)
+            log.warning("Ultron API up on %d but HUD port %d not yet listening", port, HUD_PORT)
             return
         time.sleep(1)
     log.warning("Services did not come up in time")
