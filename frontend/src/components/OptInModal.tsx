@@ -204,7 +204,7 @@ export function OptInModal({ onClose }: OptInModalProps) {
             Your name and savings are public; email is not displayed.
           </p>
           <a
-            href="https://codeWithNitish01.github.io/OpenUltron/telemetry/"
+            href="https://github.com/harshverse-svg/nexus-pilot/telemetry/"
             target="_blank"
             rel="noreferrer"
             className="inline-block underline mt-1"

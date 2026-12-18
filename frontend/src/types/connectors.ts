@@ -1,4 +1,4 @@
-export interface SetupStep {
+﻿export interface SetupStep {
   label: string;
   url?: string;
   urlLabel?: string;
@@ -211,7 +211,7 @@ export const SOURCE_CATALOG: ConnectorMeta[] = [
       },
       {
         label: '(Optional) Set the app icon: in the left sidebar click "Basic Information" → scroll to "Display Information" → upload the Ultron logo',
-        url: 'https://github.com/codeWithNitish01/OpenUltron/blob/main/assets/ultron-slack-icon.png',
+        url: 'https://github.com/harshverse-svg/nexus-pilot/blob/main/assets/ultron-slack-icon.png',
         urlLabel: 'Download icon',
       },
     ],
