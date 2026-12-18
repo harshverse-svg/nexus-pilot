@@ -259,8 +259,11 @@ export function UltronPage() {
   const [vision, setVision] = useState(false);
   // Pilot mode: Ultron drives the PC; the server owns it, so this only mirrors and switches it.
   const [pilot, setPilot] = useState('');
-  const togglePilot = () =>
-    fetch(`${hub()}/v1/ultron/pilot?on=${!pilot}`, { method: 'POST', headers: authHeaders() })
+  const togglePilot = () => {
+    if (pilot) {
+      void fetch(`${hub()}/v1/ultron/v2/task/stop`, { method: 'POST', headers: authHeaders() }).catch(() => undefined);
+    }
+    return fetch(`${hub()}/v1/ultron/pilot?on=${!pilot}`, { method: 'POST', headers: authHeaders() })
       .then((r) => (r.ok ? r.json() : null))
       .then((d) => {
         if (!d) return;
@@ -268,6 +271,7 @@ export function UltronPage() {
         void announce(d.say);
       })
       .catch(() => undefined);
+  };
   const visionRef = useRef(false);
   visionRef.current = vision;
   const [visionFloat, setVisionFloat] = useState<'none' | 'pip' | 'page' | 'app'>('none');
@@ -1180,9 +1184,15 @@ export function UltronPage() {
         e.preventDefault();
         onCore();
       } else if (e.key === 'Escape') {
-        if (showSettings) setShowSettings(false);
+        if (showRuntimeV2) setShowRuntimeV2(false);
+        else if (showSettings) setShowSettings(false);
         else if (actions) setActions(null);
-        else {
+        else if (pilot) {
+          void fetch(`${hub()}/v1/ultron/v2/task/stop`, { method: 'POST', headers: authHeaders() }).catch(() => undefined);
+          void fetch(`${hub()}/v1/ultron/pilot?on=false`, { method: 'POST', headers: authHeaders() }).catch(() => undefined);
+          setPilot('');
+          say({ role: 'system', text: 'Stopped Pilot mode (Esc).' });
+        } else {
           shutdown();
           navigate('/');
         }
@@ -1190,7 +1200,7 @@ export function UltronPage() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [actions, navigate, onCore, showSettings, shutdown]);
+  }, [actions, navigate, onCore, pilot, say, showRuntimeV2, showSettings, shutdown]);
 
   useEffect(() => () => shutdown(), [shutdown]);
   // The setup's sentences start with "Ultron": don't answer them.
@@ -1492,7 +1502,7 @@ export function UltronPage() {
                   className={`jv-vis-pill ${pilot ? 'jv-on' : ''}`}
                   onClick={togglePilot}
                   aria-pressed={!!pilot}
-                  title="Visual Pilot: sees annotated screenshots & drives sites/apps. Esc twice stops it."
+                  title="Visual Pilot: sees annotated screenshots & drives sites/apps. Press Esc to stop it."
                 >
                   <Crosshair size={16} aria-hidden /> {pilot ? `Pilot · ${pilot.slice(0, 28)}` : 'Pilot mode'}
                 </button>

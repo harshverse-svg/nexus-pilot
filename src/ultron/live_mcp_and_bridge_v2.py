@@ -64,12 +64,30 @@ from .voice_workflows_routines_v2 import (
 )
 
 
+_V4_CLIENT_LOCK = threading.Lock()
+_V4_CLIENT: httpx.Client | None = None
+
+
+def _v4_client() -> httpx.Client:
+    """Shared IPv4-first persistent httpx.Client (avoids 30s Windows NAT64 IPv6 fallback timeouts)."""
+    global _V4_CLIENT
+    with _V4_CLIENT_LOCK:
+        if _V4_CLIENT is None or _V4_CLIENT.is_closed:
+            _V4_CLIENT = httpx.Client(
+                transport=httpx.HTTPTransport(local_address="0.0.0.0", retries=1),
+                limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
+                timeout=httpx.Timeout(18.0, connect=3.5),
+            )
+        return _V4_CLIENT
+
+
 def _wire_hooks() -> None:
-    """Bind SafetyGate and Overlay draw handler directly into DesktopRuntimeV2."""
+    """Bind SafetyGate, Overlay draw handler, and instant Esc/user interrupt stop."""
     RUNTIME.set_hooks(
         on_draw=OVERLAY.apply_dsl,
         on_safety_check=SAFETY_ENGINE.safety_hook,
     )
+    RUNTIME.interrupt.set_on_trip(lambda reason: ORCHESTRATOR.stop_all(reason, from_hook=True))
 
 
 _wire_hooks()
@@ -122,7 +140,7 @@ def run_doctor_probe() -> dict[str, Any]:
 
     ollama_info: dict[str, Any] = {"running": False, "models": [], "ps": []}
     try:
-        with httpx.Client(timeout=1.5) as client:
+        with httpx.Client(timeout=httpx.Timeout(1.5, connect=0.6)) as client:
             tags = client.get("http://127.0.0.1:11434/api/tags")
             if tags.status_code == 200:
                 ollama_info["running"] = True
@@ -237,141 +255,143 @@ def _call_vlm_cascade(
     user_text: str,
     data_url: str,
     max_tokens: int = 340,
-    timeout_s: float = 32.0,
+    timeout_s: float = 18.0,
+    stop_event: threading.Event | None = None,
 ) -> tuple[str, str]:
-    """Query best available Vision-Language model: NVIDIA NIM VLM -> optional Gemini -> OpenRouter -> Ollama gemma4."""
+    """Query best fast Vision-Language model over IPv4-pooled client (+ Groq UIA/OCR backup)."""
+    if stop_event is not None and stop_event.is_set():
+        return "", "stopped"
+
     nim_url = os.environ.get("ULTRON_NIM_URL", "https://integrate.api.nvidia.com/v1/chat/completions")
     nv_key = get_key_value("NVIDIA_API_KEY")
     gem_key = get_key_value("GEMINI_API_KEY")
     or_key = get_key_value("OPENROUTER_API_KEY")
+    groq_key = get_key_value("GROQ_API_KEY")
 
     b64_img = data_url.split(",", 1)[1] if "," in data_url else data_url
     use_cloud = not SAFETY_ENGINE.egress.keep_local()
+    client = _v4_client()
 
-    # 1. Optional Google Gemini Vision (if user supplied free GEMINI_API_KEY)
-    if use_cloud and gem_key:
+    if use_cloud and gem_key and not (stop_event and stop_event.is_set()):
         try:
-            with httpx.Client(timeout=timeout_s) as client:
-                r = client.post(
-                    f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gem_key}",
-                    json={
-                        "systemInstruction": {"parts": [{"text": sys_prompt}]},
-                        "contents": [
-                            {
-                                "role": "user",
-                                "parts": [
-                                    {"text": user_text},
-                                    {"inlineData": {"mimeType": "image/jpeg", "data": b64_img}},
-                                ],
-                            }
-                        ],
-                        "generationConfig": {"temperature": 0.1, "maxOutputTokens": max_tokens},
-                    },
-                )
-                if r.status_code == 200:
-                    cands = r.json().get("candidates") or []
-                    if cands:
-                        parts = (cands[0].get("content") or {}).get("parts") or []
-                        txt = "\n".join(str(pt.get("text", "")) for pt in parts).strip()
-                        if txt:
-                            return txt, "gemini-2.5-flash"
+            r = client.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={gem_key}",
+                json={
+                    "systemInstruction": {"parts": [{"text": sys_prompt}]},
+                    "contents": [{"role": "user", "parts": [{"text": user_text}, {"inlineData": {"mimeType": "image/jpeg", "data": b64_img}}]}],
+                    "generationConfig": {"temperature": 0.1, "maxOutputTokens": max_tokens},
+                },
+                timeout=httpx.Timeout(min(timeout_s, 14.0), connect=3.5),
+            )
+            if r.status_code == 200:
+                cands = r.json().get("candidates") or []
+                if cands:
+                    parts = (cands[0].get("content") or {}).get("parts") or []
+                    txt = "\n".join(str(pt.get("text", "")) for pt in parts).strip()
+                    if txt:
+                        return txt, "gemini-2.5-flash"
         except Exception:
             pass
 
-    # 2. Live NVIDIA NIM VLM Cascade (uses active NVIDIA_API_KEY)
     if use_cloud and nv_key:
         nim_override = os.environ.get("ULTRON_PILOT_MODEL", "").strip()
         chain = [nim_override] if nim_override else []
-        for m in (
-            "nvidia/nemotron-3.5-super-vl-120b-a12b",
-            "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
-        ):
+        for m in ("nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"):
             if m not in chain:
                 chain.append(m)
-
         for model_id in chain:
+            if stop_event is not None and stop_event.is_set():
+                return "", "stopped"
             try:
-                with httpx.Client(timeout=timeout_s) as client:
-                    r = client.post(
-                        nim_url,
-                        headers={"Authorization": f"Bearer {nv_key}"},
-                        json={
-                            "model": model_id,
-                            "messages": [
-                                {"role": "system", "content": sys_prompt},
-                                {
-                                    "role": "user",
-                                    "content": [
-                                        {"type": "text", "text": user_text},
-                                        {"type": "image_url", "image_url": {"url": data_url}},
-                                    ],
-                                },
-                            ],
-                            "temperature": 0.1,
-                            "max_tokens": max_tokens,
-                            "chat_template_kwargs": {"enable_thinking": False},
-                        },
-                    )
-                    if r.status_code == 200:
-                        raw = str(r.json()["choices"][0]["message"]["content"] or "").strip()
-                        if raw:
-                            return raw, model_id
-            except Exception:
-                continue
-
-    # 3. Optional OpenRouter VLM backup
-    if use_cloud and or_key:
-        try:
-            with httpx.Client(timeout=timeout_s) as client:
                 r = client.post(
-                    "https://openrouter.ai/api/v1/chat/completions",
-                    headers={"Authorization": f"Bearer {or_key}"},
+                    nim_url,
+                    headers={"Authorization": f"Bearer {nv_key}"},
                     json={
-                        "model": "qwen/qwen2.5-vl-72b-instruct:free",
+                        "model": model_id,
                         "messages": [
                             {"role": "system", "content": sys_prompt},
-                            {
-                                "role": "user",
-                                "content": [
-                                    {"type": "text", "text": user_text},
-                                    {"type": "image_url", "image_url": {"url": data_url}},
-                                ],
-                            },
+                            {"role": "user", "content": [{"type": "text", "text": user_text}, {"type": "image_url", "image_url": {"url": data_url}}]},
                         ],
                         "temperature": 0.1,
                         "max_tokens": max_tokens,
+                        "chat_template_kwargs": {"enable_thinking": False},
                     },
+                    timeout=httpx.Timeout(timeout_s, connect=3.5),
                 )
                 if r.status_code == 200:
                     raw = str(r.json()["choices"][0]["message"]["content"] or "").strip()
                     if raw:
-                        return raw, "openrouter-vlm"
+                        return raw, model_id
+            except Exception:
+                continue
+
+    if use_cloud and or_key and not (stop_event and stop_event.is_set()):
+        try:
+            r = client.post(
+                "https://openrouter.ai/api/v1/chat/completions",
+                headers={"Authorization": f"Bearer {or_key}"},
+                json={
+                    "model": "qwen/qwen2.5-vl-72b-instruct:free",
+                    "messages": [
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": [{"type": "text", "text": user_text}, {"type": "image_url", "image_url": {"url": data_url}}]},
+                    ],
+                    "temperature": 0.1,
+                    "max_tokens": max_tokens,
+                },
+                timeout=httpx.Timeout(min(timeout_s, 14.0), connect=3.5),
+            )
+            if r.status_code == 200:
+                raw = str(r.json()["choices"][0]["message"]["content"] or "").strip()
+                if raw:
+                    return raw, "openrouter-vlm"
         except Exception:
             pass
 
-    # 4. Local offline Ollama fallback: gemma4:e4b (multimodal)
-    try:
-        with httpx.Client(timeout=28.0) as client:
+    if use_cloud and groq_key and not (stop_event and stop_event.is_set()):
+        for gm in ("openai/gpt-oss-120b", "qwen/qwen3.8-27b"):
+            try:
+                r = client.post(
+                    "https://api.groq.com/openai/v1/chat/completions",
+                    headers={"Authorization": f"Bearer {groq_key}"},
+                    json={
+                        "model": gm,
+                        "messages": [
+                            {"role": "system", "content": sys_prompt},
+                            {"role": "user", "content": user_text + "\n(Visual image unavailable; act from Controls [id, role, label, nx, ny] and OCR snippet.)"},
+                        ],
+                        "temperature": 0.1,
+                        "max_tokens": max_tokens,
+                    },
+                    timeout=httpx.Timeout(10.0, connect=3.0),
+                )
+                if r.status_code == 200:
+                    raw = str(r.json()["choices"][0]["message"]["content"] or "").strip()
+                    if raw:
+                        return raw, f"groq:{gm}"
+            except Exception:
+                continue
+
+    if not (stop_event and stop_event.is_set()):
+        try:
             r = client.post(
                 "http://127.0.0.1:11434/api/chat",
                 json={
                     "model": "gemma4:e4b",
-                    "messages": [
-                        {"role": "system", "content": sys_prompt},
-                        {"role": "user", "content": user_text, "images": [b64_img]},
-                    ],
+                    "messages": [{"role": "system", "content": sys_prompt}, {"role": "user", "content": user_text, "images": [b64_img]}],
                     "stream": False,
                     "think": False,
                     "keep_alive": "10m",
                     "options": {"temperature": 0.1, "num_predict": max_tokens},
                 },
+                timeout=httpx.Timeout(24.0, connect=0.6),
             )
             if r.status_code == 200:
                 raw = str(r.json().get("message", {}).get("content", "") or "").strip()
                 if raw:
                     return raw, "ollama:gemma4:e4b"
-    except Exception:
-        pass
+        except Exception:
+            pass
 
     return "", "none"
 
@@ -388,6 +408,125 @@ class TaskRunState:
     summary: str = ""
     model_used: str = ""
     steps_log: list[dict[str, Any]] = field(default_factory=list)
+
+
+_WELL_KNOWN_SITES: dict[str, str] = {
+    "youtube": "https://www.youtube.com",
+    "yt": "https://www.youtube.com",
+    "google": "https://www.google.com",
+    "google news": "https://news.google.com",
+    "news": "https://news.google.com",
+    "gmail": "https://mail.google.com",
+    "outlook": "https://outlook.live.com",
+    "github": "https://github.com",
+    "amazon": "https://www.amazon.in",
+    "flipkart": "https://www.flipkart.com",
+    "netflix": "https://www.netflix.com",
+    "prime video": "https://www.primevideo.com",
+    "chatgpt": "https://chatgpt.com",
+    "wikipedia": "https://en.wikipedia.org",
+    "whatsapp web": "https://web.whatsapp.com",
+}
+
+
+def _open_target(target: str, goal: str) -> str:
+    """Safely open a URL, known website, or Windows desktop app."""
+    import webbrowser
+    from urllib.parse import quote_plus
+    from .server import pc_control
+
+    clean = str(target or "").strip().strip('"\' ')
+    low = clean.lower()
+    if low in ("edge", "microsoft edge", "chrome", "google chrome", "notepad", "calculator", "calc", "terminal", "explorer", "file explorer", "vs code", "vscode"):
+        return str(pc_control.run("open_app", {"name": clean}, goal))
+
+    if low == "spotify":
+        lnks = pc_control._start_menu_shortcuts()
+        if pc_control._running("spotify") or "spotify" in lnks:
+            return str(pc_control.run("open_app", {"name": "spotify"}, goal))
+        webbrowser.open("https://open.spotify.com")
+        return "Opened open.spotify.com in browser."
+
+    if low in _WELL_KNOWN_SITES:
+        webbrowser.open(_WELL_KNOWN_SITES[low])
+        return f"Opened {_WELL_KNOWN_SITES[low]}."
+
+    if re.match(r"^https?://", clean, re.I):
+        webbrowser.open(clean)
+        return f"Opened {clean}."
+
+    if re.match(r"^[a-z0-9-]+\.[a-z]{2,}(/\S*)?$", clean, re.I):
+        url = f"https://{clean}"
+        webbrowser.open(url)
+        return f"Opened {url}."
+
+    res = pc_control.run("open_app", {"name": clean}, goal)
+    if isinstance(res, str) and not res.startswith("I couldn't find"):
+        return res
+    webbrowser.open(f"https://www.google.com/search?q={quote_plus(clean)}")
+    return f"Searched Google for {clean}."
+
+
+def _pre_open_for_goal(goal: str) -> str | None:
+    """Deterministic Turn-0 launcher so YouTube/Spotify/News open straight on screen."""
+    import webbrowser
+    from urllib.parse import quote_plus
+    from .server import pc_control
+
+    g = " ".join(str(goal or "").strip().split())
+    low = g.lower()
+
+    m_yt = re.search(
+        r"(?:open|go to|on|in)\s+youtube\b.*?(?:play|search(?:\s+for)?|find|watch|open)\s+(?:the\s+)?(?:latest\s+)?(.+?)$|"
+        r"^(?:play|watch)\s+(.+?)\s+(?:on|in)\s+youtube\b",
+        low,
+    )
+    if m_yt:
+        q = (m_yt.group(1) or m_yt.group(2) or "").strip(" .!?")
+        q = re.sub(r"^(?:some|a|an|any)\s+", "", q)
+        if q:
+            webbrowser.open(f"https://www.youtube.com/results?search_query={quote_plus(q)}")
+            time.sleep(2.1)
+            return f"Opened YouTube search results for {q!r}."
+
+    m_sp = re.search(
+        r"(?:open|go to|on|in)\s+spotify\b.*?(?:play|search(?:\s+for)?|find|listen to)\s+(?:the\s+)?(.+?)$|"
+        r"^(?:play|put on)\s+(.+?)\s+(?:on|in)\s+spotify\b",
+        low,
+    )
+    if m_sp:
+        q = (m_sp.group(1) or m_sp.group(2) or "").strip(" .!?")
+        lnks = pc_control._start_menu_shortcuts()
+        if pc_control._running("spotify") or "spotify" in lnks:
+            pc_control.run("open_app", {"name": "spotify"}, goal)
+            time.sleep(1.5)
+            return f"Opened Spotify desktop app for {q!r}."
+        webbrowser.open(f"https://open.spotify.com/search/{quote_plus(q)}" if q else "https://open.spotify.com")
+        time.sleep(2.2)
+        return f"Opened Spotify Web search for {q!r}."
+
+    m_news = re.search(
+        r"^(?:please\s+)?(?:search|find|open|read|show|check)\s+(?:some\s+|the\s+|latest\s+|today'?s\s+)?news(?:\s+(?:about|on|for)\s+(.+?))?(?:\s+(?:on|in)\s+(?:browser|chrome|edge|google))?[.!?]*$",
+        low,
+    )
+    if m_news:
+        topic = (m_news.group(1) or "").strip()
+        webbrowser.open(f"https://news.google.com/search?q={quote_plus(topic)}" if topic else "https://news.google.com")
+        time.sleep(2.0)
+        return f"Opened Google News ({topic or 'top stories'})."
+
+    m_web_search = re.search(
+        r"(?:open|on|in)\s+(?:browser|chrome|edge|google)\b.*?(?:search(?:\s+for)?|find|look up)\s+(.+?)$",
+        low,
+    )
+    if m_web_search:
+        q = m_web_search.group(1).strip(" .!?")
+        if q:
+            webbrowser.open(f"https://www.google.com/search?q={quote_plus(q)}")
+            time.sleep(2.0)
+            return f"Opened Google search for {q!r}."
+
+    return None
 
 
 class PilotLiveOrchestratorV2:
@@ -416,9 +555,10 @@ class PilotLiveOrchestratorV2:
                 "steps": run.steps_log[-15:],
             }
 
-    def stop_all(self, reason: str = "Stopped by user") -> dict[str, Any]:
+    def stop_all(self, reason: str = "Stopped by user", *, from_hook: bool = False) -> dict[str, Any]:
         self._stop_flag.set()
-        RUNTIME.interrupt.trip(reason)
+        if not from_hook:
+            RUNTIME.interrupt.trip(reason)
         with self._lock:
             run = self._tasks.get(self._active_run_id)
             if run and run.status in ("running", "waiting_review"):
@@ -432,6 +572,7 @@ class PilotLiveOrchestratorV2:
         if inst and inst.get("handled"):
             return {"instant": True, **inst}
 
+        self._stop_flag.set()
         run_id = uuid.uuid4().hex[:10]
         state = TaskRunState(run_id=run_id, goal=goal, mode=RUNTIME.mode)
         with self._lock:
@@ -454,19 +595,45 @@ class PilotLiveOrchestratorV2:
         self._run_loop(state, max_turns=max_turns)
         return state
 
+    def _aborted(self) -> str | None:
+        if self._stop_flag.is_set():
+            return "Stopped by user."
+        tripped, why = RUNTIME.interrupt.tripped()
+        if tripped:
+            self._stop_flag.set()
+            return why or "Stopped by Esc / user takeover."
+        return None
+
     def _run_loop(self, state: TaskRunState, max_turns: int) -> None:
         import shlex
-        import webbrowser
 
-        RUNTIME.interrupt.arm()
         RUNTIME.frames.start_background_loop()
         trace_events: list[dict[str, Any]] = []
         notes_history: list[str] = []
         front_proc = ""
+        acted_count = 0
+        nudged_false_done = False
+        read_only_goal = bool(
+            re.search(r"\b(read|summarize|explain|describe|what('?s| is) on|check)\b", state.goal, re.I)
+            and not re.search(r"\b(open|play|search|click|type|write|send|download)\b", state.goal, re.I)
+        )
         try:
+            pre = _pre_open_for_goal(state.goal)
+            if pre:
+                notes_history.append(pre)
+                state.steps_log.append({"turn": 0, "cmd": "pre_open", "ok": True, "detail": pre})
+                acted_count += 1
+
+            RUNTIME.interrupt.arm()
+            if (abort_msg := self._aborted()) is not None:
+                state.status = "stopped"
+                state.summary = abort_msg
+                return
+
             for turn in range(1, max_turns + 1):
-                if self._stop_flag.is_set():
+                if (abort_msg := self._aborted()) is not None:
                     state.status = "stopped"
+                    state.summary = abort_msg
                     return
                 state.turn = turn
 
@@ -475,11 +642,15 @@ class PilotLiveOrchestratorV2:
                 front_proc = frame.front_process
                 controls = RUNTIME.uia.snapshot(hwnd=frame.front_hwnd, fresh=True, limit=55)
 
-                # Build Set-of-Marks annotated visual screenshot + OpenSky compact legend + OCR cues
                 pil_img = frame.to_pil()
                 som_url, som_legend = render_som_annotated_frame(pil_img, controls, frame.width, frame.height)
                 ocr_words = OCR_POINTER.ocr_words(pil_img)[:60]
                 ocr_sample = " ".join(str(w.get("text", "")) for w in ocr_words)[:500]
+
+                if (abort_msg := self._aborted()) is not None:
+                    state.status = "stopped"
+                    state.summary = abort_msg
+                    return
 
                 app_notes_ctx = APP_NOTES.prompt_context_for_app(f"{frame.front_process} {frame.front_title}")
                 matched_routines = ROUTINES.find_matching(state.goal, frame.front_process)
@@ -489,7 +660,7 @@ class PilotLiveOrchestratorV2:
                     else ""
                 )
                 sys_prompt = _mode_system_prompt(state.mode, app_notes_ctx, routine_hint)
-                history_txt = ("\nObservations so far:\n" + "\n".join(notes_history[-5:])) if notes_history else ""
+                history_txt = ("\nObservations & actions completed so far:\n" + "\n".join(notes_history[-6:])) if notes_history else ""
                 controls_json = json.dumps(som_legend[:44], ensure_ascii=False)
                 user_prompt = (
                     f"Goal: {state.goal}\n"
@@ -504,33 +675,40 @@ class PilotLiveOrchestratorV2:
                     user_text=user_prompt,
                     data_url=som_url,
                     max_tokens=340,
-                    timeout_s=34.0,
+                    timeout_s=18.0,
+                    stop_event=self._stop_flag,
                 )
                 headers_t = RUNTIME.clock.now()
-                if model_id:
+                if (abort_msg := self._aborted()) is not None:
+                    state.status = "stopped"
+                    state.summary = abort_msg
+                    return
+
+                if model_id and model_id != "stopped":
                     state.model_used = model_id
                 lines = [ln.strip() for ln in raw_reply.splitlines() if ln.strip() and not ln.strip().startswith("```")]
                 if not lines:
                     state.status = "error"
-                    state.summary = "Visual planner returned no commands"
+                    state.summary = "Visual planner returned no commands."
                     return
 
                 done_hit = False
                 for idx, raw_line in enumerate(lines[:6]):
-                    if self._stop_flag.is_set():
+                    if (abort_msg := self._aborted()) is not None:
                         state.status = "stopped"
+                        state.summary = abort_msg
                         return
                     if not RUNTIME.stream_guard.accept_line(turn, idx, raw_line):
                         continue
                     line_start_t = RUNTIME.clock.now()
 
-                    # High-level automation verbs: read_all & write_app
                     low_ln = raw_line.lower()
                     if low_ln.startswith("read_all"):
                         doc = read_full_document(RUNTIME, max_chars=12000, max_scrolls=3)
                         notes_history.append(f"FULL_DOCUMENT ({doc.get('source')}): {doc.get('text', '')[:3800]}")
                         state.steps_log.append({"turn": turn, "cmd": raw_line, "ok": True, "chars": doc.get("chars", 0)})
-                        break  # re-plan immediately with complete document text
+                        acted_count += 1
+                        break
 
                     if low_ln.startswith("write_app "):
                         try:
@@ -542,6 +720,7 @@ class PilotLiveOrchestratorV2:
                         w_res = write_in_app(RUNTIME, app=w_app, text=w_text, new_document=("notepad" in w_app.lower() and turn == 1))
                         state.steps_log.append({"turn": turn, "cmd": raw_line, **w_res})
                         notes_history.append(f"Wrote {w_res.get('chars_typed', 0)} chars into {w_res.get('app')}")
+                        acted_count += 1
                         if w_res.get("ok"):
                             break
                         continue
@@ -552,27 +731,28 @@ class PilotLiveOrchestratorV2:
                             target_open = toks[1] if len(toks) >= 2 else raw_line[5:].strip()
                         except ValueError:
                             target_open = raw_line[5:].strip().strip(chr(34))
-                        if re.match(r"^(https?://|[a-z0-9-]+\.[a-z]{2,}(/|$))", target_open, re.I):
-                            url = target_open if target_open.startswith("http") else f"https://{target_open}"
-                            webbrowser.open(url)
-                        else:
-                            from .server import pc_control
-                            pc_control.open_app(target_open)
-                        time.sleep(1.0)
-                        state.steps_log.append({"turn": turn, "cmd": raw_line, "ok": True})
-                        notes_history.append(f"Opened {target_open}")
+                        open_msg = _open_target(target_open, state.goal)
+                        time.sleep(1.2)
+                        state.steps_log.append({"turn": turn, "cmd": raw_line, "ok": True, "detail": open_msg})
+                        notes_history.append(open_msg)
+                        acted_count += 1
                         break
 
                     cmd = parse_pilot_line(raw_line)
                     if cmd is None:
                         continue
                     if cmd.verb == "done":
-                        state.summary = cmd.args.get("text", "Done")
+                        if acted_count == 0 and not read_only_goal and not nudged_false_done:
+                            nudged_false_done = True
+                            notes_history.append(
+                                "SYSTEM: No action executed yet. Do NOT emit 'done' yet — emit open/click/type/write_app now."
+                            )
+                            break
+                        state.summary = cmd.args.get("text", "Done.")
                         state.status = "completed"
                         done_hit = True
                         break
 
-                    # Freefall ProviderGrounder visual fallback if @"target" missed both UIA and OCR
                     if "ref" in cmd.args and cmd.args["ref"].startswith("@") and not cmd.args["ref"].startswith("@t"):
                         if RUNTIME.uia.resolve_ref(cmd.args["ref"], hwnd=frame.front_hwnd) is None:
                             q_lbl = cmd.args["ref"].lstrip("@").strip().strip(chr(34) + chr(39))
@@ -660,6 +840,8 @@ class PilotLiveOrchestratorV2:
                         state.status = "stopped"
                         state.summary = str(res.get("reason", "User interrupted"))
                         return
+                    if res.get("ok") and cmd.verb not in ("say", "note", "wait"):
+                        acted_count += 1
                     trace_events.append(
                         {
                             "verb": cmd.verb,
@@ -684,7 +866,8 @@ class PilotLiveOrchestratorV2:
             state.status = "error"
             state.summary = str(exc)
         finally:
-            state.ended_at = time.time()
+            if state.ended_at is None:
+                state.ended_at = time.time()
             RUNTIME.interrupt.disarm()
 
 

@@ -125,7 +125,7 @@ class SemanticRecallV2:
 
     def _embed(self, text: str) -> tuple[list[float], bool]:
         try:
-            with httpx.Client(timeout=2.5) as client:
+            with httpx.Client(timeout=httpx.Timeout(2.5, connect=0.6)) as client:
                 r = client.post(
                     self._ollama_emb_url,
                     json={"model": self._model, "prompt": text[:1500]},

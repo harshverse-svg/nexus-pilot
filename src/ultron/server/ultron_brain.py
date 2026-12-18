@@ -1028,6 +1028,12 @@ def _pilot(on: bool) -> str:
         return "Pilot mode needs desktop control, which is off or not on Windows here."
     from ultron.server import pilot_mode
 
+    if not on:
+        try:
+            from ultron.live_mcp_and_bridge_v2 import ORCHESTRATOR
+            ORCHESTRATOR.stop_all("Pilot mode turned off")
+        except Exception:
+            pass
     return pilot_mode.set_on(on)
 
 

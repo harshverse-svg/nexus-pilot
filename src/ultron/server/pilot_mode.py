@@ -167,11 +167,14 @@ def _cursor_pos() -> tuple[int, int]:
 
 def set_on(on: bool) -> str:
     STATE.update(on=on, at=time.time(), status="ready" if on else "")
-    if on:
-        return (
-            "Pilot mode on. Tell me what to do on your PC. Press Esc twice to stop me."
-        )
-    return "Pilot mode off."
+    if not on:
+        try:
+            from ultron.live_mcp_and_bridge_v2 import ORCHESTRATOR
+            ORCHESTRATOR.stop_all("Pilot mode turned off")
+        except Exception:
+            pass
+        return "Pilot mode off."
+    return "Pilot mode on. Tell me what to do on your PC. Press Esc to stop me."
 
 
 def active() -> bool:
@@ -333,17 +336,30 @@ def _label(cmd: str, a: dict[str, Any]) -> str:
 
 def run(conv: str, said: str, run_tool=None):  # noqa: ANN001
     """Execute via Set-of-Marks Visual VLM Orchestrator v2 (NVIDIA NIM + Freefall Grounding)."""
-    if not _RUN.acquire(blocking=False):
-        yield "I'm already driving the desktop. Press Esc twice to stop me first."
+    from ultron.live_mcp_and_bridge_v2 import ORCHESTRATOR
+
+    low = said.strip().lower()
+    if re.fullmatch(r"(?:stop|cancel|abort|halt|stop driving|stop pilot)(?:\s+please)?[.!]?", low):
+        ORCHESTRATOR.stop_all("Stopped by user")
+        set_on(False)
+        yield "Stopped Pilot mode."
+        return
+
+    acquired = _RUN.acquire(blocking=False)
+    if not acquired:
+        if not ORCHESTRATOR.active_status().get("active"):
+            ORCHESTRATOR.stop_all("Clearing stale lock")
+            acquired = _RUN.acquire(timeout=0.5)
+    if not acquired:
+        yield "I'm already driving the desktop. Press Esc to stop me first."
         return
     try:
-        from ultron.live_mcp_and_bridge_v2 import ORCHESTRATOR
         STATE.update(step=1, since=time.time(), status="visual driving")
-        res = ORCHESTRATOR.run_blocking(said, max_turns=12)
+        res = ORCHESTRATOR.run_blocking(said, max_turns=10)
         STATE.update(
             step=res.turn,
             took=round(time.time() - STATE["since"], 1),
-            status=res.status,
+            status="ready" if STATE["on"] else res.status,
             at=time.time(),
         )
         yield res.summary or "Done."

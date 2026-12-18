@@ -221,6 +221,76 @@ def test_som_visual_freefall_matcher_and_key_slots(tmp_path: Path) -> None:
     assert "slots" in rk.json()
 
 
+
+def test_pilot_preopen_esc_abort_and_v4_speed(tmp_path: Path) -> None:
+    import time
+    from unittest.mock import patch
+    from PIL import Image
+    import io, base64
+    os.environ["OPENJARVIS_HOME"] = str(tmp_path)
+
+    from ultron.live_mcp_and_bridge_v2 import (
+        ORCHESTRATOR,
+        _call_vlm_cascade,
+        _open_target,
+        _pre_open_for_goal,
+    )
+    from ultron.server import pc_control
+    from ultron.server.desktop_runtime_v2 import RUNTIME
+
+    # 1. Verify _pre_open_for_goal opens YouTube search directly (mock webbrowser so CI does not launch Chrome)
+    opened_urls: list[str] = []
+    with patch("webbrowser.open", side_effect=lambda u: opened_urls.append(u) or True), patch("time.sleep"):
+        msg_yt = _pre_open_for_goal("open youtube and play techwiser video")
+        assert msg_yt is not None and any("youtube.com/results?search_query=techwiser+video" in u for u in opened_urls)
+        opened_urls.clear()
+        msg_news = _pre_open_for_goal("search latest news")
+        assert msg_news is not None and any("news.google.com" in u for u in opened_urls)
+
+    # 2. Verify _open_target invokes pc_control.run("open_app") safely (never AttributeError)
+    called_apps: list[str] = []
+    orig_run = pc_control.run
+    def _fake_run(name, args, said=""):
+        if name == "open_app":
+            called_apps.append(args["name"])
+            return f"Opened {args['name']}."
+        return orig_run(name, args, said)
+    with patch.object(pc_control, "run", side_effect=_fake_run):
+        res_np = _open_target("notepad", "write a letter")
+        assert "notepad" in called_apps and "Opened" in res_np
+
+    # 3. Verify Win32InterruptGuard.trip immediately aborts active Orchestrator via on_trip hook
+    RUNTIME.interrupt.arm()
+    ORCHESTRATOR._stop_flag.clear()
+    RUNTIME.interrupt.trip("Esc pressed — stopped Pilot mode")
+    assert ORCHESTRATOR._stop_flag.is_set()
+    assert ORCHESTRATOR._aborted() is not None
+    RUNTIME.interrupt.disarm()
+
+    # 4. Verify live IPv4 VLM call completes cleanly when keys exist (never hits 30s+ IPv6 hang)
+    real_env = Path(r"D:\OpenUltron-v2-data\cloud-keys.env")
+    if real_env.exists():
+        for ln in real_env.read_text(encoding="utf-8", errors="ignore").splitlines():
+            if ln.startswith("NVIDIA_API_KEY=") and len(ln.split("=", 1)[1].strip()) > 6:
+                os.environ["NVIDIA_API_KEY"] = ln.split("=", 1)[1].strip().strip("\"'")
+                im = Image.new("RGB", (480, 320), (20, 26, 36))
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=75)
+                durl = "data:image/jpeg;base64," + base64.b64encode(buf.getvalue()).decode()
+                t0 = time.monotonic()
+                txt, model_id = _call_vlm_cascade(
+                    sys_prompt="Reply with only one line: done \"ok\"",
+                    user_text="Test frame",
+                    data_url=durl,
+                    max_tokens=24,
+                    timeout_s=12.0,
+                )
+                dt = time.monotonic() - t0
+                assert txt and model_id != "none", f"VLM failed: {txt!r} {model_id}"
+                assert dt < 12.0, f"VLM took too long ({dt:.2f}s) — IPv6 regression?"
+                print(f"LIVE_V4_VLM_OK model={model_id} dt={dt:.2f}s")
+                break
+
 if __name__ == "__main__":
     import inspect
     passed = 0
@@ -230,6 +300,7 @@ if __name__ == "__main__":
         "test_automations_rollback_semantic_and_mcp",
         "test_fastapi_v2_routes",
         "test_som_visual_freefall_matcher_and_key_slots",
+        "test_pilot_preopen_esc_abort_and_v4_speed",
     ):
         fn = globals()[name]
         if "tmp_path" in inspect.signature(fn).parameters:
@@ -239,4 +310,4 @@ if __name__ == "__main__":
             fn()
         print(f"PASS: {name}")
         passed += 1
-    print(f"ALL_V2_TESTS_PASSED={passed}/5")
+    print(f"ALL_V2_TESTS_PASSED={passed}/6")

@@ -697,6 +697,11 @@ class Win32InterruptGuard:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._thread_id: int = 0
+        self._on_trip: Callable[[str], None] | None = None
+
+    def set_on_trip(self, cb: Callable[[str], None] | None) -> None:
+        with self._lock:
+            self._on_trip = cb
 
     def set_drift_mode(self, mode: DriftMode) -> None:
         with self._lock:
@@ -730,10 +735,17 @@ class Win32InterruptGuard:
             return self._tripped, self._reason
 
     def trip(self, reason: str) -> None:
+        cb = None
         with self._lock:
             if not self._tripped:
                 self._tripped = True
                 self._reason = reason
+                cb = self._on_trip
+        if cb is not None:
+            try:
+                cb(reason)
+            except Exception:
+                pass
 
     def _start_pump(self) -> None:
         if os.name != "nt":
@@ -775,9 +787,7 @@ class Win32InterruptGuard:
                             now = time.monotonic()
                             with self._lock:
                                 self._esc_times.append(now)
-                                if len(self._esc_times) >= 2 and (now - self._esc_times[-2]) < 1.2:
-                                    self._tripped = True
-                                    self._reason = "Double Esc pressed"
+                            self.trip("Esc pressed — stopped Pilot mode")
                         else:
                             self.trip("User key pressed")
             return user32.CallNextHookEx(None, code, wparam, lparam)
@@ -1883,7 +1893,7 @@ def _launch_app_if_needed(app_hint: str) -> None:
     except Exception:
         try:
             from . import pc_control
-            pc_control.open_app(app_hint)
+            pc_control.run("open_app", {"name": app_hint}, app_hint)
             time.sleep(0.9)
         except Exception:
             pass

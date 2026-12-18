@@ -592,6 +592,23 @@ class _ModelDeciderBase:
         )
 
 
+_V4_CLIENT_LOCK = threading.Lock()
+_V4_CLIENT: httpx.Client | None = None
+
+
+def _v4_client() -> httpx.Client:
+    """Shared IPv4-first persistent httpx.Client to avoid dead NAT64 IPv6 timeouts on Windows."""
+    global _V4_CLIENT
+    with _V4_CLIENT_LOCK:
+        if _V4_CLIENT is None or _V4_CLIENT.is_closed:
+            _V4_CLIENT = httpx.Client(
+                transport=httpx.HTTPTransport(local_address="0.0.0.0", retries=1),
+                limits=httpx.Limits(max_connections=12, max_keepalive_connections=6),
+                timeout=httpx.Timeout(12.0, connect=3.0),
+            )
+        return _V4_CLIENT
+
+
 class NIMFastDecider(_ModelDeciderBase):
     """Uses Ultron's active NVIDIA NIM / OmniRoute endpoint when egress allows cloud."""
 
@@ -626,9 +643,11 @@ class NIMFastDecider(_ModelDeciderBase):
             return None
         t0 = time.monotonic()
         try:
-            with httpx.Client(timeout=timeout_s) as client:
+            client = _v4_client()
+            if True:
                 r = client.post(
                     self.endpoint,
+                    timeout=timeout_s,
                     headers={"Authorization": f"Bearer {api_key}"},
                     json={
                         "model": self.model,
@@ -659,9 +678,11 @@ class OllamaLocalDecider(_ModelDeciderBase):
     def decide(self, q: DecideQuestion, timeout_s: float = 6.0) -> DecideAnswer | None:
         t0 = time.monotonic()
         try:
-            with httpx.Client(timeout=timeout_s) as client:
+            client = _v4_client()
+            if True:
                 r = client.post(
                     self.url,
+                    timeout=timeout_s,
                     json={
                         "model": self.model,
                         "messages": self.build_messages(q),
@@ -709,11 +730,33 @@ class DeciderRouter:
         if not allow_model:
             return lex or DecideAnswer(kind=q.kind, decision="unknown", confidence=0.0, needs_hand=True)
 
-        # 2. If privacy keep_local() is off, try NVIDIA NIM free endpoint first (avoids 6GB GPU thrash)
+        # 2. If privacy keep_local() is off, try NVIDIA NIM -> optional Groq fast decider
         if not self.egress.keep_local():
             nim_ans = self.nim.decide(q)
             if nim_ans is not None:
                 return nim_ans
+            groq_key = get_key_value("GROQ_API_KEY")
+            if groq_key:
+                try:
+                    t0 = time.monotonic()
+                    rg = _v4_client().post(
+                        "https://api.groq.com/openai/v1/chat/completions",
+                        headers={"Authorization": f"Bearer {groq_key}"},
+                        json={
+                            "model": "qwen/qwen3.8-27b",
+                            "messages": self.nim.build_messages(q),
+                            "temperature": 0.0,
+                            "max_tokens": 160,
+                        },
+                        timeout=4.0,
+                    )
+                    if rg.status_code == 200:
+                        content = rg.json()["choices"][0]["message"]["content"]
+                        ans = self.nim.parse_json(content, q, "groq:qwen3.8-27b", (time.monotonic() - t0) * 1000.0)
+                        if ans is not None:
+                            return ans
+                except Exception:
+                    pass
 
         # 3. Local Ollama fallback (gemma4:e4b with think=False)
         loc_ans = self.ollama.decide(q)
